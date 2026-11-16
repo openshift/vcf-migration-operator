@@ -2,6 +2,7 @@ package vsphere
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/url"
 	"strings"
@@ -69,7 +70,7 @@ func SanitizeServer(server string) string {
 }
 
 func cacheKey(p Params) string {
-	return fmt.Sprintf("%s#%s#%s", p.Server, p.Datacenter, p.Username)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%t", p.Server, p.Datacenter, p.Username, p.Password, p.Insecure))))
 }
 
 // NewSession creates a new vSphere session by connecting to the vCenter server
@@ -143,7 +144,8 @@ func (s *Session) Close(ctx context.Context) {
 }
 
 // GetOrCreate returns an existing cached session for the given Params or creates
-// a new one. Sessions are cached by server, datacenter, and username.
+// a new one. Cache identity includes credentials and TLS policy. Superseded
+// sessions remain until ClearSessions so in-flight users are not logged out.
 func GetOrCreate(ctx context.Context, p Params) (*Session, error) {
 	key := cacheKey(p)
 
