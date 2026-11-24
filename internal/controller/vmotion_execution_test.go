@@ -53,7 +53,10 @@ func (b *executionBackend) Relocate(ctx context.Context, vc, dc, biosUUID string
 	return b.submit(ctx)
 }
 
-func (b *executionBackend) ShutdownGuest(ctx context.Context, _, _, _ string) (vsphere.VMotionSubmission, error) {
+func (b *executionBackend) ShutdownGuest(ctx context.Context, vc, dc, biosUUID string) (vsphere.VMotionSubmission, error) {
+	if vc != cleanupTestSource || dc != vmotionPlanTestSourceDatacenter || biosUUID != executionTestBIOSUUID {
+		return vsphere.VMotionSubmission{}, fmt.Errorf("shutdown must use source identity and scope")
+	}
 	return b.submit(ctx)
 }
 
@@ -102,7 +105,7 @@ func newVMotionExecutionFixture(t *testing.T, hooks interceptor.Funcs) (*VmwareC
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(m).WithStatusSubresource(m).WithInterceptorFuncs(hooks).Build()
-	r := &VmwareCloudFoundationMigrationReconciler{Client: c, APIReader: c}
+	r := &VmwareCloudFoundationMigrationReconciler{Client: c, APIReader: c, StorageController: &fakeStorageController{}}
 	return r, readExecution(t, r, m)
 }
 
@@ -650,7 +653,7 @@ func TestVMotionObservationConflictsAndTaskUncertainty(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := readExecution(t, r, m).Status.NodeMigration
-	if got.Progress != "keep concurrent progress" || got.Intervention == nil || got.Workers.Nodes[0].RelocationOutcome.State != migrationv1alpha1.NodeMigrationOutcomeUnknown {
+	if got.Progress != "keep concurrent progress" || got.Intervention != nil || got.Workers.Nodes[0].RelocationOutcome.State != migrationv1alpha1.NodeMigrationOutcomeUnknown {
 		t.Fatalf("lost conflict merge/uncertainty: %+v", got)
 	}
 	if got.ActiveAction.Reason == "missing task with secret details" {
@@ -759,7 +762,10 @@ func TestVMotionResultRejectsReplacedExecutionIdentity(t *testing.T) {
 func TestVMotionContradictorySubmissionIsUncertain(t *testing.T) {
 	r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
 	b := &executionBackend{submit: func(context.Context) (vsphere.VMotionSubmission, error) {
-		result, _ := acknowledgedRelocation()
+		result, err := acknowledgedRelocation()
+		if err != nil {
+			t.Fatal(err)
+		}
 		return result, fmt.Errorf("error with conflicting acknowledgement")
 	}}
 	m = claimExecution(t, r, m, migrationv1alpha1.NodeMigrationActionRelocateVM, b)
@@ -791,7 +797,9 @@ func TestVMotionCrashAfterClaimBeforeExternalRequest(t *testing.T) {
 				t.Error("expected simulated crash")
 			}
 		}()
-		_ = r.submitVMotionAction(context.Background(), m, executionTestNode, migrationv1alpha1.NodeMigrationActionRelocateVM, b)
+		if err := r.submitVMotionAction(context.Background(), m, executionTestNode, migrationv1alpha1.NodeMigrationActionRelocateVM, b); err != nil {
+			t.Fatalf("submitting before simulated crash: %v", err)
+		}
 	}()
 	m = readExecution(t, r, m)
 	b.submit = func(context.Context) (vsphere.VMotionSubmission, error) {
@@ -902,8 +910,8 @@ func TestVMotionObservationTimeoutStillAllowsDeletionHandoff(t *testing.T) {
 			t.Fatalf("observation returned after %s, want bounded 30-second read", elapsed)
 		}
 		m = readExecution(t, r, m)
-		if m.Status.NodeMigration.Intervention == nil {
-			t.Fatal("timed-out read did not preserve uncertainty")
+		if m.Status.NodeMigration.Intervention != nil || m.Status.NodeMigration.ActiveAction.ObservationState != migrationv1alpha1.NodeMigrationObservationUnknown {
+			t.Fatal("timed-out read did not preserve retryable uncertainty")
 		}
 		m.Annotations = map[string]string{migrationv1alpha1.AnnotationAllowDeletion: allowDeletionAnnotationValue}
 		if err := r.Update(context.Background(), m); err != nil {
@@ -1113,7 +1121,7 @@ func TestVMotionClaimRejectsMissingFrozenDatacenter(t *testing.T) {
 }
 
 func TestVMotionRecoveryRefusalPreservesObservationCadence(t *testing.T) {
-	for _, name := range []string{"missing verifier", "stale action", "no intervention", "claimant still authorized", "uncertain evidence"} {
+	for _, name := range []string{"missing verifier", "stale action", "claimant still authorized", "uncertain evidence"} {
 		t.Run(name, func(t *testing.T) {
 			r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
 			b := &executionBackend{submit: func(context.Context) (vsphere.VMotionSubmission, error) {

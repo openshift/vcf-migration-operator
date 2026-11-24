@@ -253,6 +253,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 	// deleted, or rolled back. The record is retained behind the finalizer
 	// until the migration is complete or an administrator allows deletion.
 	if !migration.DeletionTimestamp.IsZero() {
+		if migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] != allowDeletionAnnotationValue {
+			latest := &migrationv1alpha1.VmwareCloudFoundationMigration{}
+			if err := r.permissionReader().Get(ctx, client.ObjectKeyFromObject(migration), latest); err != nil {
+				return ctrl.Result{}, fmt.Errorf("checking storage plan release authorization: %w", err)
+			}
+			if latest.UID != migration.UID {
+				return ctrl.Result{RequeueAfter: vmotionObservationInterval}, nil
+			}
+			migration = latest
+			baseStatus = *latest.Status.DeepCopy()
+		}
 		complete, err := isCompletionRecordedForSpec(migration)
 		if err != nil {
 			return ctrl.Result{}, err
