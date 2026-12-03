@@ -84,6 +84,16 @@ type VmwareCloudFoundationMigrationReconciler struct {
 	// liveServer is the Infrastructure spelling used for credential lookup.
 	vmotionInventoryFunc func(ctx context.Context, sourceVC *configv1.VSpherePlatformVCenterSpec, liveServer string, sourceFailureDomains []configv1.VSpherePlatformFailureDomainSpec, biosUUIDs []string) (vsphere.VMotionInventory, error)
 
+	// VMotionBackend permits only observation here; action submission belongs to
+	// the later admitted workflow and is not enabled by providing this adapter.
+	VMotionBackend vsphere.VMotionReadOnlyBackend
+	// VMotionRecoveryCheck must verify claimant quiescence, outcome/inactivity, VM/Node identity,
+	// location/power, applicable health and live plan/inventory without mutations.
+	// It must honor its bounded context, including after internal waits.
+	// Uncertain evidence is a nonterminal observation; errors mean read failures.
+	// Nil blocks recovery until the qualified orchestration supplies these checks.
+	VMotionRecoveryCheck func(context.Context, *migrationv1alpha1.VmwareCloudFoundationMigration) (migrationv1alpha1.NodeMigrationObservationState, error)
+
 	// lastStallEventKey identifies the set of old worker machines described by the
 	// most recent OldWorkersStalled Warning event; lastStallEventTime is when that
 	// event was recorded. Together they debounce the event to at most one per
@@ -233,19 +243,35 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		return ctrl.Result{}, nil
 	}
 
+	// Observe existing VMotion claims before pause/spec/deletion gates. Explicit
+	// deletion handoff must remain possible even when vCenter is unavailable.
+	if stop, result, err := r.reconcileVMotionAction(ctx, migration); stop || err != nil {
+		return result, err
+	}
+
 	// Deletion stops new actions only: nothing is cancelled, powered off,
 	// deleted, or rolled back. The record is retained behind the finalizer
 	// until the migration is complete or an administrator allows deletion.
 	if !migration.DeletionTimestamp.IsZero() {
+		if migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] != allowDeletionAnnotationValue {
+			latest := &migrationv1alpha1.VmwareCloudFoundationMigration{}
+			if err := r.permissionReader().Get(ctx, client.ObjectKeyFromObject(migration), latest); err != nil {
+				return ctrl.Result{}, fmt.Errorf("checking storage plan release authorization: %w", err)
+			}
+			if latest.UID != migration.UID {
+				return ctrl.Result{RequeueAfter: vmotionObservationInterval}, nil
+			}
+			migration = latest
+			baseStatus = *latest.Status.DeepCopy()
+		}
 		complete, err := isCompletionRecordedForSpec(migration)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		adminAllowed := migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == "true"
-		if complete || adminAllowed {
-			// StorageWorkloadMigrations live in workload namespaces and cannot be
-			// owned by this namespaced object, so release them explicitly.
-			if err := r.StorageController.DeleteStaleStoragePlans(ctx, migration, nil /* plan */); err != nil {
+		adminAllowed := migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == allowDeletionAnnotationValue
+		if (complete && !hasUnresolvedVMotionAction(migration)) || adminAllowed {
+			// StorageWorkloadMigrations cannot be owned across namespaces.
+			if err := r.StorageController.DeleteStaleStoragePlans(ctx, migration, nil); err != nil {
 				return ctrl.Result{}, fmt.Errorf("releasing storage plans: %w", err)
 			}
 			if err := r.updateRetentionFinalizer(ctx, migration); err != nil {
@@ -258,10 +284,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		message := fmt.Sprintf("deletion is blocked until the migration completes or an administrator sets the annotation %s=\"true\"", migrationv1alpha1.AnnotationAllowDeletion)
 		if util.SetCondition(migration, migrationv1alpha1.ConditionAccepted, metav1.ConditionFalse, migrationv1alpha1.ReasonDeletionBlocked, message) {
 			log.Info("retaining deleted migration record while work is outstanding")
-			r.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonDeletionBlocked, migrationv1alpha1.ReasonDeletionBlocked, "%s", message)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonDeletionBlocked, migrationv1alpha1.ReasonDeletionBlocked, "%s", message)
+			}
 			if err := r.updateStatus(ctx, migration, baseStatus); err != nil {
 				return ctrl.Result{}, err
 			}
+		}
+		if hasVMotionAction(migration) {
+			return ctrl.Result{RequeueAfter: vmotionObservationInterval}, nil
 		}
 		return ctrl.Result{}, nil
 	}
