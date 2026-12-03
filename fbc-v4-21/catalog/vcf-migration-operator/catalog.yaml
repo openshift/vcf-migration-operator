@@ -1,0 +1,172 @@
+---
+schema: olm.package
+name: vcf-migration-operator
+defaultChannel: dev-preview
+description: |
+  The VCF Migration Operator automates migrating OpenShift clusters between VMware vCenters
+  (e.g. VMware Cloud Foundation / VCF), orchestrating infrastructure preparation, multi-site
+  configuration, machine migration, and source cleanup.
+---
+schema: olm.channel
+package: vcf-migration-operator
+name: dev-preview
+entries:
+  - name: vcf-migration-operator.v0.1.0
+---
+image: registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-operator-bundle@sha256:d9af9d4717c21626bd5b087d15d1f416a38d00d649d9db6df4878034c46a9240
+name: vcf-migration-operator.v0.1.0
+package: vcf-migration-operator
+properties:
+- type: olm.gvk
+  value:
+    group: migration.openshift.io
+    kind: VmwareCloudFoundationMigration
+    version: v1alpha1
+- type: olm.package
+  value:
+    packageName: vcf-migration-operator
+    version: 0.1.0
+- type: olm.csv.metadata
+  value:
+    annotations:
+      alm-examples: |-
+        [
+          {
+            "apiVersion": "migration.openshift.io/v1alpha1",
+            "kind": "VmwareCloudFoundationMigration",
+            "metadata": {
+              "labels": {
+                "app.kubernetes.io/managed-by": "kustomize",
+                "app.kubernetes.io/name": "vcf-migration-operator"
+              },
+              "name": "cluster"
+            },
+            "spec": {
+              "failureDomains": [
+                {
+                  "name": "target-fd-1",
+                  "region": "target-region",
+                  "server": "vcenter-target.example.com",
+                  "topology": {
+                    "computeCluster": "/TargetDC/host/TargetCluster",
+                    "datacenter": "TargetDC",
+                    "datastore": "/TargetDC/datastore/TargetDatastore",
+                    "folder": "/TargetDC/vm/my-cluster-infra-id",
+                    "networks": [
+                      "VM Network"
+                    ],
+                    "resourcePool": "/TargetDC/host/TargetCluster/Resources",
+                    "template": "/TargetDC/vm/rhcos-template"
+                  },
+                  "zone": "target-zone-1"
+                }
+              ],
+              "state": "Pending",
+              "targetVCenterCredentialsSecret": {
+                "name": "target-vcenter-creds",
+                "namespace": "openshift-vcf-migration"
+              }
+            }
+          }
+        ]
+      capabilities: Basic Install
+      createdAt: "2026-12-02T21:24:59Z"
+      description: Orchestrates migration of an OpenShift cluster between VMware vCenter
+        environments.
+      features.operators.openshift.io/disconnected: "true"
+      features.operators.openshift.io/fips-compliant: "true"
+      features.operators.openshift.io/proxy-aware: "false"
+      features.operators.openshift.io/tls-profiles: "false"
+      features.operators.openshift.io/token-auth-aws: "false"
+      features.operators.openshift.io/token-auth-azure: "false"
+      features.operators.openshift.io/token-auth-gcp: "false"
+      operatorframework.io/suggested-namespace: openshift-vcf-migration
+      operators.openshift.io/valid-subscription: '["OpenShift Container Platform",
+        "OpenShift Platform Plus"]'
+      operators.operatorframework.io/builder: operator-sdk-v1.42.0
+      operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
+      repository: https://github.com/openshift/vcf-migration-operator
+      support: Red Hat
+    apiServiceDefinitions: {}
+    crdDescriptions:
+      owned:
+      - description: |-
+          VmwareCloudFoundationMigration defines a controlled migration of an OpenShift
+          cluster from its current VMware vCenter environment to a destination vCenter.
+          The operator reconciles only the singleton named "cluster" in the
+          "openshift-vcf-migration" namespace.
+        displayName: Vmware Cloud Foundation Migration
+        kind: VmwareCloudFoundationMigration
+        name: vmwarecloudfoundationmigrations.migration.openshift.io
+        version: v1alpha1
+    description: |-
+      The VCF Migration Operator orchestrates migration of an existing OpenShift
+      Container Platform cluster between VMware vCenter environments. It provides
+      a controlled, observable workflow for preparing destination infrastructure,
+      moving cluster machines, removing source configuration, and confirming that
+      the migrated cluster is healthy.
+
+      ## Migration workflow
+
+      The operator progresses through ordered stages:
+
+      * Validates cluster health, credentials, vCenter inventory, and migration
+        prerequisites.
+      * Prepares destination folders and topology tags.
+      * Configures the cluster to use both source and destination vCenters.
+      * Moves worker and control-plane machines to destination failure domains.
+      * Removes source vCenter configuration after workloads are ready.
+      * Verifies cluster operators and machine configuration pools before
+        reporting the migration as complete.
+
+      Migration progress is exposed through status conditions, Kubernetes events,
+      and worker and control-plane counters. Set `spec.state` to `Paused` to stop
+      advancement between operations and return it to `Running` to resume.
+
+      For custom resource fields, status, and condition types, see the
+      [API reference](https://github.com/openshift/vcf-migration-operator/blob/main/docs/dev/api.md).
+      For package layout, reconciliation flow, and requeue strategy, see the
+      [architecture guide](https://github.com/openshift/vcf-migration-operator/blob/main/docs/dev/architecture.md).
+
+      ## Before you begin
+
+      The current release requires vSphere CSI storage to be removed before
+      preflight validation. Review the [migration spec examples](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/spec-examples.md)
+      before starting. Create one `VmwareCloudFoundationMigration`
+      resource named `cluster` in the `openshift-vcf-migration` namespace. The
+      resource defaults to `Pending`; migration begins only after you set
+      `spec.state` to `Running`.
+    displayName: VCF Migration Operator
+    installModes:
+    - supported: false
+      type: OwnNamespace
+    - supported: false
+      type: SingleNamespace
+    - supported: false
+      type: MultiNamespace
+    - supported: true
+      type: AllNamespaces
+    keywords:
+    - OpenShift
+    - migration
+    - VMware
+    - vCenter
+    - vSphere
+    - VCF
+    links:
+    - name: Documentation
+      url: https://github.com/openshift/vcf-migration-operator/tree/main/docs/user
+    - name: Source Code
+      url: https://github.com/openshift/vcf-migration-operator
+    maintainers:
+    - email: ocp-splat-team@redhat.com
+      name: SPLAT
+    maturity: alpha
+    provider:
+      name: Red Hat, Inc.
+relatedImages:
+- image: registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-operator-bundle@sha256:d9af9d4717c21626bd5b087d15d1f416a38d00d649d9db6df4878034c46a9240
+  name: ""
+- image: registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-rhel9-operator@sha256:194ebd983b776d94bcadb6cacd12d9eb3d27402c06b37df5f41f1d5c3afd13d3
+  name: ""
+schema: olm.bundle

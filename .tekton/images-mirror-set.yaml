@@ -6,7 +6,7 @@ spec:
   imageDigestMirrors:
     - source: registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-operator-bundle
       mirrors:
-        - quay.io/redhat-user-workloads/vcf-migration-operator-tenant/vcf-migration-operator-bundle-main
+        - quay.io/redhat-user-workloads/vcf-migration-operator-tenant/vcf-migration-operator-bundle-0-1
     - source: registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-rhel9-operator
       mirrors:
-        - quay.io/redhat-user-workloads/vcf-migration-operator-tenant/vcf-migration-operator-main
+        - quay.io/redhat-user-workloads/vcf-migration-operator-tenant/vcf-migration-operator-0-1
