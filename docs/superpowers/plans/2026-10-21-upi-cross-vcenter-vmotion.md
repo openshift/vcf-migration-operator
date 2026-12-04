@@ -123,6 +123,24 @@ Implementation details and boundaries: [`docs/dev/vmotion-execution.md`](../../d
 
 **Depends on:** PR 1 and PR 2 frozen source/destination identity.
 
+**Current implementation scope (user direction):** Target live-lab OCP versions
+4.20 through 5.1. This is a qualification target, not a claim of verified support.
+Retain the current branch and prerequisite commits. Author tests as useful, but
+do not execute tests; run lint and build. Keep unrelated working-tree edits.
+
+**Known gaps explicitly deferred by the user; document, do not fix in this pass:**
+
+- `InfrastructureManager.AddTargetVCenter` skips same-name failure domains
+  without verifying their topology matches the intended destination.
+- `PodManager.CheckVSpherePodsReady` can report readiness when required
+  components have zero matching pods; required-component discovery needs
+  version-specific qualification across the intended OCP range.
+
+The checklist below remains the full PR 5 acceptance boundary. Deferring these
+gaps does not satisfy that boundary: preparation/availability lab checks may
+proceed, but do not claim safe migration readiness or enable VM disruption based
+on the existing readiness result. PRs 6–8 remain separate orchestration work.
+
 **Files:** `internal/controller/vmwarecloudfoundationmigration_controller.go`, existing `internal/openshift/` configuration/pod helpers and tests, `config/manager/manager.yaml`, `config/default/`, `config/rbac/`, OLM files under `config/manifests/` and `bundle/`.
 
 - [ ] Adapt `ensureMultiSiteConfigured` and existing `AddTargetVCenter` helpers to add destination credentials/vCenter/FD while retaining source entries; verify same-name FD entries match intended topology.
@@ -132,6 +150,16 @@ Implementation details and boundaries: [`docs/dev/vmotion-execution.md`](../../d
 - [ ] Test safe retries, configuration change checkpointing, required/optional consumer discovery, off-node Ready-replica gate, PDB refusal, and leader eviction/takeover preserving the same execution. Validate generated packaging.
 
 **Merge gate:** Preparation retries are idempotent, readiness reflects qualified reloads, and a planned node cannot be disrupted without an eligible off-node operator replica.
+
+**Implementation record (current branch):**
+
+- Added a configuration-revision annotation checkpoint before consumer deletion; retry targets original pod UIDs with delete preconditions, never replacement UIDs. Credential revisions use Secret UID/resourceVersion, not credential values. MCO replacement readiness is observed.
+- Added `PodManager.CheckOperatorAvailability` for matching PDB admission, owned off-node Ready operator replica and Ready standby Node. This primitive is not wired to node disruption; PR 6 owns that integration.
+- Configured two replicas, required cross-node anti-affinity, a two-node-compatible rolling update strategy and matching PDB. Regenerated direct-install RBAC and OLM bundle, adding read-only ReplicaSet/PDB access.
+- Authored checkpoint/availability tests and adapted existing multisite fixtures. No Go tests or race tests executed, per explicit user instruction.
+- `make lint`, Go manager build, `git diff --check`, direct-install Kustomize rendering and bundle generation/validation passed. Bundle validator retained missing example/minKubeVersion warnings; local SDK builder metadata is v1.42.3.
+- Both user-deferred gaps remain unchanged. Static-pod mirror deletion and consumer reload effectiveness still need qualification. VMotion remains planning-only; shared preparation is not newly wired into the VMotion selector.
+- No live cluster changes, independent review, commits or pushes. Author static review only. This is preparation/HA foundation, not satisfaction of the full PR 5 merge gate or end-to-end migration readiness. See `docs/dev/preparation-availability.md`.
 
 ## PR 6 — Hot worker orchestration
 
