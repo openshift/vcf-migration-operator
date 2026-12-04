@@ -63,7 +63,12 @@ Container image build not run. User Dockerfile/go.mod/QE content hashes unchange
 No pushes, live-cluster actions, production drain calls or VMotion enablement.
 Task 4 remains unimplemented: terminal-action handoff, serial worker orchestration,
 automatic post-relocation baseline capture and recovery integration are not done.
-Previously deferred topology/readiness checks remain unchanged and cannot serve
-as qualified admission for a live disruptive path. Resolve scope before enabling
-that path; existing protected drain and recovery helpers alone are not a migration.
+User subsequently authorized fixing topology/readiness checks. Shared validation
+now rejects same-name FD configuration/topology collisions before preparation
+writes. Readiness requires nonzero CCM/CCM-operator/KCM groups and rejects
+terminating Ready pods; alternate CCM selectors aggregate by namespace.
+Optional storage/CSI absence still needs storage/preflight management-state
+admission. Tests authored for collision rejection before writes, required-group
+absence, CCM variants and terminating pods; not executed. No production workflow
+was enabled. Existing protected drain and recovery helpers alone are not a migration.
 

@@ -36,7 +36,10 @@ mutation, source cleanup or selector enablement.
   relocation, not before submission. Require same Lease UID and a newer renewal;
   a replaced Lease or Node cannot establish recovery.
 
-Safety boundaries: deferred FD-topology/zero-consumer gaps remain documented and
-must not be treated as qualified admission. Missing destination placement or
-health evidence must block, never become an assumed pass. Runtime qualification,
-independent review and test execution remain outstanding.
+Safety boundaries: user subsequently authorized fixing FD-topology and
+zero-consumer readiness gaps. Shared collision validation and nonzero required
+consumer groups are now implemented; live selector/reload qualification remains
+outstanding. Optional CSI absence is not proof of Removed management state:
+normal storage/preflight checks still apply. Missing placement or health evidence
+must block, never become an assumed pass. Runtime qualification, independent
+review and test execution remain outstanding.
