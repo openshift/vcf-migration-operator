@@ -227,7 +227,7 @@ func TestAddTargetVCenter(t *testing.T) {
 			wantVCenterNames: []string{"existing.example.com"},
 		},
 		{
-			name: "skips failure domain that already exists",
+			name: "rejects conflicting same-name failure domain",
 			infra: newTestInfrastructure(
 				[]configv1.VSpherePlatformVCenterSpec{
 					{Server: "source.example.com", Port: 443, Datacenters: []string{"DC0"}},
@@ -245,8 +245,7 @@ func TestAddTargetVCenter(t *testing.T) {
 					},
 				},
 			},
-			wantVCenterCount: 2,
-			wantFDCount:      1,
+			wantErr: true,
 		},
 		{
 			name: "errors when vsphere platform config is nil",

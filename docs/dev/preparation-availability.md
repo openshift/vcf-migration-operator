@@ -23,8 +23,10 @@ Infrastructure status-only updates do not invalidate the revision.
 Deletion uses original UID preconditions and current execution permission. Deleted
 or replaced UIDs are never submitted again. Deletion/API errors are returned;
 replacement termination is observed before readiness. MCO replacement readiness
-requires the original number of Ready, nonterminating MCO instances. Existing
-vSphere readiness behavior is retained as explicitly requested.
+requires the original number of Ready, nonterminating MCO instances. vSphere
+readiness now requires nonzero CCM, CCM-operator and kube-controller-manager
+consumer groups; CCM label variants are alternatives, not separate requirements.
+A terminating Ready pod does not count as Ready.
 
 The annotation contains only bounded configuration identity and original consumer
 pod references. A referenced existing pod must still match a known consumer
@@ -56,13 +58,19 @@ because node orchestration remains disabled.
 
 ## Known gaps and live-lab boundary
 
-Explicitly deferred, not fixed in this pass:
+The two previously deferred checks are now implemented:
 
-1. `AddTargetVCenter` accepts existing same-name failure domains without full
-   topology comparison.
-2. `CheckVSpherePodsReady` can pass when required components have zero matches.
-   Required/optional discovery and reload behavior need qualification for each
-   intended OCP version. Intentionally absent/removed CSI is not made mandatory.
+1. Shared failure-domain validation rejects same-name configuration/topology
+   mismatches before preparation writes, including on its configuration-present
+   fast path. An identical existing entry remains valid and is not overwritten.
+2. `CheckVSpherePodsReady` blocks missing required CCM, CCM-operator and KCM
+   groups. Selector alternatives aggregate by namespace. Missing optional Machine
+   API/storage/CSI groups do not alone block readiness; any discovered pod must
+   still be Ready. This helper does not prove that absence is intentional:
+   existing storage/preflight management-state checks remain required admission.
+
+Required/optional discovery, selector coverage and reload behavior still need
+qualification on each intended OCP version. Removed CSI is not made mandatory.
 
 Additional qualifications before VM execution:
 

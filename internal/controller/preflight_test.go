@@ -1014,6 +1014,31 @@ func TestHasTargetVCenterConfiguration(t *testing.T) {
 	}
 }
 
+func TestHasTargetVCenterConfigurationRejectsTopologyDrift(t *testing.T) {
+	r, kube, cfg, migration := msEnv(t)
+	seedTargetInInfra(t, r)
+	infra, err := cfg.ConfigV1().Infrastructures().Get(context.Background(), openshift.InfrastructureName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	infra.Spec.PlatformSpec.VSphere.FailureDomains[1].Topology.ComputeCluster = "unexpected-compute-cluster"
+	if _, err := cfg.ConfigV1().Infrastructures().Update(context.Background(), infra, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := r.hasTargetVCenterConfiguration(context.Background(), migration)
+	if err == nil || ok {
+		t.Fatalf("hasTargetVCenterConfiguration: drift accepted, ready=%t, error=%v", ok, err)
+	}
+	if _, err := r.ensureMultiSiteConfigured(context.Background(), migration); err == nil {
+		t.Fatal("ensureMultiSiteConfigured: expected topology rejection")
+	}
+	for _, action := range kube.Actions() {
+		if action.GetVerb() != "get" && action.GetVerb() != "list" {
+			t.Fatalf("preparation mutated resources before topology rejection: %v", action)
+		}
+	}
+}
+
 type preflightTestInventory struct {
 	datacenterName string
 	clusterPath    string

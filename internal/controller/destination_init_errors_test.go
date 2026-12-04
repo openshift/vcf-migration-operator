@@ -124,6 +124,22 @@ func seedTargetInInfra(t *testing.T, r *VmwareCloudFoundationMigrationReconciler
 	}
 }
 
+func seedRequiredConsumers(t *testing.T, kube *fakekube.Clientset) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for _, sel := range openshift.VSpherePodsSelectors {
+		if seen[sel.Namespace] || (!strings.HasPrefix(sel.Namespace, "openshift-cloud-controller-manager") && sel.Namespace != "openshift-kube-controller-manager") {
+			continue
+		}
+		seen[sel.Namespace] = true
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sel.Namespace, Name: "ready-consumer", UID: types.UID(sel.Namespace), Labels: sel.Labels},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+		if _, err := kube.CoreV1().Pods(sel.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func seedConsumerCheckpoint(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, m *migrationv1alpha1.VmwareCloudFoundationMigration) {
 	t.Helper()
 	revision, err := r.preparationRevision(context.Background(), m)
@@ -159,16 +175,19 @@ func assertMultiSiteErr(t *testing.T, err error, want string) {
 }
 
 // TestEnsureMultiSiteConfiguredHappyPath runs the full config path (target not
-// yet in the Infrastructure) and asserts the condition flips to True once the
-// (absent) vSphere pods are reported ready.
+// yet in the Infrastructure) and requires actual consumers before readiness.
 func TestEnsureMultiSiteConfiguredHappyPath(t *testing.T) {
-	r, _, _, m := msEnv(t)
+	r, kube, _, m := msEnv(t)
 	res, err := r.ensureMultiSiteConfigured(context.Background(), m)
 	if err != nil {
 		t.Fatalf("ensureMultiSiteConfigured: %v", err)
 	}
-	if !res.IsZero() {
-		t.Fatalf("result = %+v, want empty (pods are absent and thus ready)", res)
+	if res.RequeueAfter != 15*time.Second {
+		t.Fatalf("result = %+v, want missing-consumer wait", res)
+	}
+	seedRequiredConsumers(t, kube)
+	if _, err := r.ensureMultiSiteConfigured(context.Background(), m); err != nil {
+		t.Fatal(err)
 	}
 	cond := msCondition(m, migrationv1alpha1.ConditionMultiSiteConfigured)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
@@ -180,7 +199,8 @@ func TestEnsureMultiSiteConfiguredHappyPath(t *testing.T) {
 // target configuration was already applied on a prior reconcile: the condition is
 // seeded with WaitingForVSpherePods, so only the readiness check runs.
 func TestEnsureMultiSiteConfiguredWaitingForPodsReady(t *testing.T) {
-	r, _, _, m := msEnv(t)
+	r, kube, _, m := msEnv(t)
+	seedRequiredConsumers(t, kube)
 	seedTargetInInfra(t, r)
 	seedConsumerCheckpoint(t, r, m)
 	msSetCondition(m, migrationv1alpha1.ConditionMultiSiteConfigured, metav1.ConditionFalse, reasonWaitingForVSpherePods, "waiting")
