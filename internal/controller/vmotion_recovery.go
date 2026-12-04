@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
+	"github.com/openshift/vcf-migration-operator/internal/util"
 )
 
 const (
@@ -74,7 +75,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) recheckVMotionRecovery(ctx co
 			RequestID: request.RequestID, ExecutionID: request.ExecutionID, ActionID: request.ActionID, ConsumedAt: now,
 		}
 		current.Intervention = nil
-		r.setCondition(latest, vmotionRecoveryCondition, metav1.ConditionTrue, "RecoveryVerified", "Recovery request verified and consumed for the current execution/action; new mutations still require normal admission")
+		util.SetCondition(latest, vmotionRecoveryCondition, metav1.ConditionTrue, "RecoveryVerified", "Recovery request verified and consumed for the current execution/action; new mutations still require normal admission")
 		return true, nil
 	})
 	if err != nil {
@@ -141,7 +142,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) recordBlockedVMotionRecovery(
 		if condition != nil && condition.Status == metav1.ConditionFalse && condition.Reason == vmotionRecoveryBlockedReason && condition.Message == message && condition.ObservedGeneration == latest.Generation {
 			return false, nil
 		}
-		r.setCondition(latest, vmotionRecoveryCondition, metav1.ConditionFalse, vmotionRecoveryBlockedReason, message)
+		util.SetCondition(latest, vmotionRecoveryCondition, metav1.ConditionFalse, vmotionRecoveryBlockedReason, message)
 		published = true
 		return true, nil
 	})
