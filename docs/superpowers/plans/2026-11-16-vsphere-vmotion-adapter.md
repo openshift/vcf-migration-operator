@@ -79,3 +79,15 @@
 - [ ] Run `KUBEBUILDER_ASSETS="$PWD/bin/k8s/1.35.0-linux-amd64" go test ./internal/controller ./internal/vsphere ./api/v1alpha1 -count=1`.
 - [ ] Run `make lint`, `go build -o /tmp/vcf-migration-operator-pr4 ./cmd/main.go`, and `git diff --check`.
 - [ ] Review whole diff, verify no production submission/recovery enablement, report results and qualification gaps. Do not push.
+
+## Execution record
+
+- Continued on `SPLAT-2704-vsphere-adapter`, preserving unmerged prerequisite commits and existing session-cache fixes.
+- User explicitly prohibited running tests; all RED/GREEN, simulator and race execution steps remain unperformed. Tests were authored and typechecked by lint only.
+- Added native backend, scoped placement and UUID resolution, native check interpretation, entity privilege checks, verified cross-vCenter service locator, graceful shutdown, relocation, normal power-on and owner-scoped task observation.
+- Dedicated mutation SOAP client rejects redirects and removes transport replay hints. Every post-dispatch error conservatively becomes Unknown, including SOAP faults.
+- Added simulator/unit/HTTP transport tests; denied-rights and complete task-state/operation integration coverage remains outstanding. No runtime results claimed.
+- Static author review: no production constructor call, no controller workflow enablement, no schema/RBAC/dependency changes. Native result hosts are checked against destination pool ownership. Same-vCenter cross-datacenter and encrypted relocation fail closed pending qualification.
+- `make lint`: PASS (0 issues). `go build -o /tmp/vcf-migration-operator-pr4 ./cmd/main.go`: PASS. `git diff --check`: PASS.
+- Ruling: normal `PowerOnVM_Task` returns the directly observable VM task and does not request extra DRS operations. Its deprecated vCenter usage requires live release qualification before Cold enablement; no qualification claimed.
+- No independent reviewer dispatched; review was author self-review. No pushes. See `docs/dev/vmotion-adapter.md` for release blockers and SDK evidence.
