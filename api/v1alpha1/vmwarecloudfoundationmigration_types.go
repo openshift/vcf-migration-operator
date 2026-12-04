@@ -987,6 +987,20 @@ type NodeMigrationProgress struct {
 	// completedAt is when state became Succeeded or Failed.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+	// recoveryLeaseUID binds recovery to the Lease observed after relocation.
+	// Replacing the Lease does not establish continuity for the frozen Node.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	RecoveryLeaseUID types.UID `json:"recoveryLeaseUID,omitempty"`
+	// recoveryLeaseRenewTime is the post-relocation baseline; success requires
+	// a strictly later renewal from the same Lease and preserved Node identity.
+	// +optional
+	RecoveryLeaseRenewTime *metav1.MicroTime `json:"recoveryLeaseRenewTime,omitempty"`
+	// recoveryStartedAt bounds recovery waiting without resetting on retries.
+	// +optional
+	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
 }
 
 // VolumeDataMigrationStrategy selects how CNS volume data is migrated.
