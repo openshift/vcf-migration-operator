@@ -140,6 +140,11 @@ func TestVMotionUniqueVMInspection(t *testing.T) {
 		if err != nil || vm.Reference() != vms[0].Reference() || identity.PowerState == "" || identity.Host == "" {
 			t.Fatalf("uniqueVM: identity %+v, error %v", identity, err)
 		}
+		placement, err := observeVMotionPlacement(ctx, s, "vc", vm, identity)
+		if err != nil || placement.ResourcePoolPath == "" || len(placement.DatastorePaths) == 0 || len(placement.NetworkPaths) == 0 ||
+			placement.HostComputeResourceRef != placement.ResourcePoolOwner {
+			t.Fatalf("observeVMotionPlacement: %+v, %v", placement, err)
+		}
 		checks := types.ArrayOfCheckResult{CheckResult: []types.CheckResult{{Host: properties.Runtime.Host}}}
 		if err := checkVMotionHosts(ctx, s, *properties.ResourcePool, checks); err != nil {
 			t.Fatalf("checkVMotionHosts: %v", err)

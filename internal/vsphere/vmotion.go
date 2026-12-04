@@ -117,8 +117,62 @@ func (b *vmotionBackend) InspectVM(ctx context.Context, vc, dc, uuid string) (VM
 	if err != nil {
 		return VMotionVM{}, err
 	}
-	_, identity, err := uniqueVM(ctx, s, vc, uuid)
-	return identity, err
+	vm, identity, err := uniqueVM(ctx, s, vc, uuid)
+	if err != nil {
+		return VMotionVM{}, err
+	}
+	return observeVMotionPlacement(ctx, s, vc, vm, identity)
+}
+
+func observeVMotionPlacement(ctx context.Context, s *Session, vc string, vm *object.VirtualMachine, identity VMotionVM) (VMotionVM, error) {
+	var properties mo.VirtualMachine
+	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "resourcePool", "datastore", "network", "runtime.host", "runtime.powerState"}, &properties); err != nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: property lookup failed")
+	}
+	if properties.Config == nil || !strings.EqualFold(properties.Config.Uuid, identity.BIOSUUID) || properties.ResourcePool == nil || properties.Runtime.Host == nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: identity, pool or host evidence unavailable")
+	}
+	scoped := func(ref types.ManagedObjectReference) VMotionManagedObjectReference {
+		return VMotionManagedObjectReference{VCenter: vc, Datacenter: s.Datacenter, Type: ref.Type, Value: ref.Value}
+	}
+	pool := object.NewResourcePool(s.Client.Client, *properties.ResourcePool)
+	owner, err := pool.Owner(ctx)
+	if err != nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: pool ownership unavailable")
+	}
+	identity.ResourcePoolRef = scoped(*properties.ResourcePool)
+	identity.ResourcePoolOwner = scoped(owner.Reference())
+	identity.ResourcePoolPath, err = find.InventoryPath(ctx, s.Client.Client, *properties.ResourcePool)
+	if err != nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: pool path unavailable")
+	}
+	host := object.NewHostSystem(s.Client.Client, *properties.Runtime.Host)
+	var hostProperties mo.HostSystem
+	if err := host.Properties(ctx, host.Reference(), []string{"parent"}, &hostProperties); err != nil || hostProperties.Parent == nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: host ownership unavailable")
+	}
+	identity.HostComputeResourceRef = scoped(*hostProperties.Parent)
+	identity.Host, err = find.InventoryPath(ctx, s.Client.Client, host.Reference())
+	if err != nil {
+		return VMotionVM{}, fmt.Errorf("observing VMotion placement: host path unavailable")
+	}
+	identity.PowerState = string(properties.Runtime.PowerState)
+	for _, group := range []struct {
+		references []types.ManagedObjectReference
+		paths      *[]string
+	}{
+		{properties.Datastore, &identity.DatastorePaths}, {properties.Network, &identity.NetworkPaths},
+	} {
+		*group.paths = nil
+		for _, reference := range group.references {
+			path, err := find.InventoryPath(ctx, s.Client.Client, reference)
+			if err != nil {
+				return VMotionVM{}, fmt.Errorf("observing VMotion placement: datastore or network path unavailable")
+			}
+			*group.paths = append(*group.paths, path)
+		}
+	}
+	return identity, nil
 }
 
 func requireVMotionPrivileges(ctx context.Context, s *Session, ref types.ManagedObjectReference, privileges ...string) error {
