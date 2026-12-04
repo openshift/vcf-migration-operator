@@ -170,6 +170,8 @@ const oldWorkerStallEventPrefix = "Old worker deletion stalled: "
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=infrastructures;clusteroperators,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=clusterversions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=featuregates,verbs=get;list;watch
@@ -756,9 +758,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	checkpoint, err := readPreparationCheckpoint(migration)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	waitingForPods := false
-	if cond := apimeta.FindStatusCondition(migration.Status.Conditions, condType); cond != nil {
-		waitingForPods = configApplied && cond.Reason == reasonWaitingForVSpherePods
+	if configApplied && checkpoint.Revision != "" {
+		revision, err := r.preparationRevision(ctx, migration)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		waitingForPods = checkpoint.Revision == revision
 	}
 
 	if !waitingForPods {
@@ -816,22 +826,20 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 		}
 		log.V(1).Info("cloud-provider-config updated")
 
-		// Restart MCO pods.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Restarting MCO pods")
-		if err := syncControllerConfig(ctx, r.KubeClient); err != nil {
-			return ctrl.Result{}, fmt.Errorf("syncing controller config (MCO restart): %w", err)
+		// Persist original pod identities before any reload side effect.
+		checkpoint, err = r.checkpointConsumerReload(ctx, migration)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
+	}
 
-		// Restart vSphere pods.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Restarting vSphere pods")
-		podMgr := openshift.NewPodManager(r.KubeClient)
-		if err := podMgr.RestartVSpherePods(ctx); err != nil {
-			return ctrl.Result{}, fmt.Errorf("restarting vSphere pods: %w", err)
-		}
-
-		// Set message so next reconcile only runs readiness check.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, reasonWaitingForVSpherePods, "Waiting for vSphere pods to become ready")
-		// Fall through to readiness check below (no return).
+	util.SetCondition(migration, condType, metav1.ConditionFalse, reasonWaitingForVSpherePods, "Waiting for snapshotted consumers to be replaced and ready")
+	reloaded, err := r.reloadCheckpointConsumers(ctx, checkpoint)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !reloaded {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
 	podMgr := openshift.NewPodManager(r.KubeClient)
