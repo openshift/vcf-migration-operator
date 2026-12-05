@@ -76,7 +76,7 @@ func hotWorkerRecovered(frozen *migrationv1alpha1.NodeMigrationProgress, node *c
 	if lease.UID != frozen.RecoveryLeaseUID {
 		return false, fmt.Errorf("verifying Hot worker recovery: Lease was replaced")
 	}
-	if !lease.Spec.RenewTime.After(frozen.RecoveryLeaseRenewTime.Time) {
+	if !lease.Spec.RenewTime.After(frozen.RecoveryLeaseRenewTime.Time) || !lease.Spec.RenewTime.After(frozen.RecoveryStartedAt.Time) {
 		return false, nil
 	}
 	for _, condition := range node.Status.Conditions {
