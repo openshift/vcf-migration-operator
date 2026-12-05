@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
 	"github.com/openshift/vcf-migration-operator/internal/execution"
@@ -89,7 +91,12 @@ func msEnv(t *testing.T) (*VmwareCloudFoundationMigrationReconciler, *fakekube.C
 		},
 	}
 
+	scheme := runtime.NewScheme()
+	if err := migrationv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	r := &VmwareCloudFoundationMigrationReconciler{
+		Client:       ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(m.DeepCopy()).Build(),
 		ConfigClient: cfg,
 		KubeClient:   kube,
 		Recorder:     events.NewFakeRecorder(50),
@@ -117,6 +124,35 @@ func seedTargetInInfra(t *testing.T, r *VmwareCloudFoundationMigrationReconciler
 	}
 }
 
+func seedRequiredConsumers(t *testing.T, kube *fakekube.Clientset) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for _, sel := range openshift.VSpherePodsSelectors {
+		if seen[sel.Namespace] || (!strings.HasPrefix(sel.Namespace, "openshift-cloud-controller-manager") && sel.Namespace != "openshift-kube-controller-manager") {
+			continue
+		}
+		seen[sel.Namespace] = true
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: sel.Namespace, Name: "ready-consumer", UID: types.UID(sel.Namespace), Labels: sel.Labels},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+		if _, err := kube.CoreV1().Pods(sel.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func seedConsumerCheckpoint(t *testing.T, r *VmwareCloudFoundationMigrationReconciler, m *migrationv1alpha1.VmwareCloudFoundationMigration) {
+	t.Helper()
+	revision, err := r.preparationRevision(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(preparationCheckpoint{Revision: revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Annotations = map[string]string{preparationAnnotation: string(data)}
+}
+
 func msCondition(m *migrationv1alpha1.VmwareCloudFoundationMigration, condType string) *metav1.Condition {
 	return apimeta.FindStatusCondition(m.Status.Conditions, condType)
 }
@@ -139,16 +175,19 @@ func assertMultiSiteErr(t *testing.T, err error, want string) {
 }
 
 // TestEnsureMultiSiteConfiguredHappyPath runs the full config path (target not
-// yet in the Infrastructure) and asserts the condition flips to True once the
-// (absent) vSphere pods are reported ready.
+// yet in the Infrastructure) and requires actual consumers before readiness.
 func TestEnsureMultiSiteConfiguredHappyPath(t *testing.T) {
-	r, _, _, m := msEnv(t)
+	r, kube, _, m := msEnv(t)
 	res, err := r.ensureMultiSiteConfigured(context.Background(), m)
 	if err != nil {
 		t.Fatalf("ensureMultiSiteConfigured: %v", err)
 	}
-	if !res.IsZero() {
-		t.Fatalf("result = %+v, want empty (pods are absent and thus ready)", res)
+	if res.RequeueAfter != 15*time.Second {
+		t.Fatalf("result = %+v, want missing-consumer wait", res)
+	}
+	seedRequiredConsumers(t, kube)
+	if _, err := r.ensureMultiSiteConfigured(context.Background(), m); err != nil {
+		t.Fatal(err)
 	}
 	cond := msCondition(m, migrationv1alpha1.ConditionMultiSiteConfigured)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
@@ -160,8 +199,10 @@ func TestEnsureMultiSiteConfiguredHappyPath(t *testing.T) {
 // target configuration was already applied on a prior reconcile: the condition is
 // seeded with WaitingForVSpherePods, so only the readiness check runs.
 func TestEnsureMultiSiteConfiguredWaitingForPodsReady(t *testing.T) {
-	r, _, _, m := msEnv(t)
+	r, kube, _, m := msEnv(t)
+	seedRequiredConsumers(t, kube)
 	seedTargetInInfra(t, r)
+	seedConsumerCheckpoint(t, r, m)
 	msSetCondition(m, migrationv1alpha1.ConditionMultiSiteConfigured, metav1.ConditionFalse, reasonWaitingForVSpherePods, "waiting")
 	if _, err := r.ensureMultiSiteConfigured(context.Background(), m); err != nil {
 		t.Fatalf("ensureMultiSiteConfigured: %v", err)
@@ -178,6 +219,7 @@ func TestEnsureMultiSiteConfiguredWaitingForPodsReady(t *testing.T) {
 func TestEnsureMultiSiteConfiguredPodsNotReady(t *testing.T) {
 	r, kube, _, m := msEnv(t)
 	seedTargetInInfra(t, r)
+	seedConsumerCheckpoint(t, r, m)
 	msSetCondition(m, migrationv1alpha1.ConditionMultiSiteConfigured, metav1.ConditionFalse, reasonWaitingForVSpherePods, "waiting")
 	notReady := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: ccoNamespace,
@@ -295,7 +337,7 @@ func TestEnsureMultiSiteConfiguredErrors(t *testing.T) {
 			return false, nil, nil
 		})
 		_, err := r.ensureMultiSiteConfigured(ctx, m)
-		assertMultiSiteErr(t, err, "syncing controller config")
+		assertMultiSiteErr(t, err, "snapshotting consumer pods")
 	})
 
 	t.Run("restart vSphere pods error", func(t *testing.T) {
@@ -307,7 +349,7 @@ func TestEnsureMultiSiteConfiguredErrors(t *testing.T) {
 			return false, nil, nil
 		})
 		_, err := r.ensureMultiSiteConfigured(ctx, m)
-		assertMultiSiteErr(t, err, "restarting vSphere pods")
+		assertMultiSiteErr(t, err, "snapshotting consumer pods")
 	})
 }
 

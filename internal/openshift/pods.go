@@ -38,21 +38,26 @@ type PodSelector struct {
 //   - CSI: app=vmware-vsphere-csi-driver-* (older) and app=vsphere-csi-driver-* (newer).
 //   - Cluster storage operator: present in 4.x; namespace may not exist on minimal clusters.
 //   - CCM operator and kube-controller-manager: standard labels.
-const csiDriversNamespace = "openshift-cluster-csi-drivers"
+const (
+	csiDriversNamespace  = "openshift-cluster-csi-drivers"
+	ccmPodsNamespace     = "openshift-cloud-controller-manager"
+	ccmOperatorNamespace = "openshift-cloud-controller-manager-operator"
+	kcmPodsNamespace     = "openshift-kube-controller-manager"
+)
 
 var VSpherePodsSelectors = []PodSelector{
 	// Cloud controller manager (vSphere CCM) — 4.18–4.21
 	{
-		Namespace: "openshift-cloud-controller-manager",
+		Namespace: ccmPodsNamespace,
 		Labels:    map[string]string{"k8s-app": "vsphere-cloud-controller-manager"},
 	},
 	{
-		Namespace: "openshift-cloud-controller-manager",
+		Namespace: ccmPodsNamespace,
 		Labels:    map[string]string{"infrastructure.openshift.io/cloud-controller-manager": "CCM"},
 	},
 	// Cloud controller manager operator
 	{
-		Namespace: "openshift-cloud-controller-manager-operator",
+		Namespace: ccmOperatorNamespace,
 		Labels:    map[string]string{"name": "cluster-cloud-controller-manager-operator"},
 	},
 	// Machine API controller — 4.18–4.21
@@ -85,7 +90,7 @@ var VSpherePodsSelectors = []PodSelector{
 	},
 	// Kube controller manager
 	{
-		Namespace: "openshift-kube-controller-manager",
+		Namespace: kcmPodsNamespace,
 		Labels:    map[string]string{"app": "kube-controller-manager"},
 	},
 }
@@ -174,10 +179,11 @@ type ComponentStatus struct {
 	Total int32
 }
 
-// CheckVSpherePodsReady performs a non-blocking check of all vSphere-related pods
-// and returns their aggregate readiness status. Supports 4.18–4.21: if a
-// namespace or selector returns NotFound (e.g. component not present on that
-// version), that component is skipped and does not block readiness.
+// CheckVSpherePodsReady aggregates alternative selectors per required consumer.
+// Missing CCM, CCM operator or kube-controller-manager pods block readiness.
+// Other components may be absent (including intentionally removed CSI), but any
+// discovered pod must be Ready. Errors other than absence are returned. Selector
+// coverage for the target OCP 4.20–5.1 range still requires live qualification.
 func (p *PodManager) CheckVSpherePodsReady(ctx context.Context) (*VSpherePodsStatus, error) {
 	log := klog.FromContext(ctx)
 	log.V(2).Info("checking vSphere pods readiness")
@@ -188,6 +194,7 @@ func (p *PodManager) CheckVSpherePodsReady(ctx context.Context) (*VSpherePodsSta
 	}
 
 	var notReadyParts []string
+	found := make(map[string]bool)
 
 	for _, sel := range VSpherePodsSelectors {
 		selector := labels.Set(sel.Labels).String()
@@ -205,6 +212,9 @@ func (p *PodManager) CheckVSpherePodsReady(ctx context.Context) (*VSpherePodsSta
 		componentName := fmt.Sprintf("%s/%s", sel.Namespace, selector)
 		var ready int32
 		total := int32(len(pods.Items))
+		if total > 0 {
+			found[sel.Namespace] = true
+		}
 
 		for i := range pods.Items {
 			if isPodReady(&pods.Items[i]) {
@@ -223,6 +233,12 @@ func (p *PodManager) CheckVSpherePodsReady(ctx context.Context) (*VSpherePodsSta
 		}
 	}
 
+	for _, namespace := range []string{ccmPodsNamespace, ccmOperatorNamespace, kcmPodsNamespace} {
+		if !found[namespace] {
+			status.AllReady = false
+			notReadyParts = append(notReadyParts, namespace+": required consumer has no matching pods")
+		}
+	}
 	if !status.AllReady {
 		status.NotReadyReason = strings.Join(notReadyParts, "; ")
 		log.V(2).Info("vSphere pods not all ready", "reason", status.NotReadyReason)
@@ -235,6 +251,9 @@ func (p *PodManager) CheckVSpherePodsReady(ctx context.Context) (*VSpherePodsSta
 
 // isPodReady returns true if the pod has the Ready condition set to True.
 func isPodReady(pod *corev1.Pod) bool {
+	if pod.DeletionTimestamp != nil {
+		return false
+	}
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
 			return true

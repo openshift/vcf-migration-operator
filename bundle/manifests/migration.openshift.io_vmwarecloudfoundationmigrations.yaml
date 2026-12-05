@@ -1041,6 +1041,24 @@ spec:
                               maxLength: 512
                               minLength: 1
                               type: string
+                            recoveryLeaseRenewTime:
+                              description: |-
+                                recoveryLeaseRenewTime is the post-relocation baseline; success requires
+                                a strictly later renewal from the same Lease and preserved Node identity.
+                              format: date-time
+                              type: string
+                            recoveryLeaseUID:
+                              description: |-
+                                recoveryLeaseUID binds recovery to the Lease observed after relocation.
+                                Replacing the Lease does not establish continuity for the frozen Node.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            recoveryStartedAt:
+                              description: recoveryStartedAt bounds recovery waiting
+                                without resetting on retries.
+                              format: date-time
+                              type: string
                             relocationOutcome:
                               description: relocationOutcome remains intact when a
                                 later power-on is recorded.
@@ -1247,6 +1265,13 @@ spec:
                               - WaitingForNode
                               - Succeeded
                               - Failed
+                              type: string
+                            targetDatacenter:
+                              description: |-
+                                targetDatacenter is the frozen destination datacenter. When set, it must
+                                be non-empty and at most 253 characters. VMotion claims require this field.
+                              maxLength: 253
+                              minLength: 1
                               type: string
                             targetDatastore:
                               description: |-
@@ -1652,6 +1677,24 @@ spec:
                               maxLength: 512
                               minLength: 1
                               type: string
+                            recoveryLeaseRenewTime:
+                              description: |-
+                                recoveryLeaseRenewTime is the post-relocation baseline; success requires
+                                a strictly later renewal from the same Lease and preserved Node identity.
+                              format: date-time
+                              type: string
+                            recoveryLeaseUID:
+                              description: |-
+                                recoveryLeaseUID binds recovery to the Lease observed after relocation.
+                                Replacing the Lease does not establish continuity for the frozen Node.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            recoveryStartedAt:
+                              description: recoveryStartedAt bounds recovery waiting
+                                without resetting on retries.
+                              format: date-time
+                              type: string
                             relocationOutcome:
                               description: relocationOutcome remains intact when a
                                 later power-on is recorded.
@@ -1858,6 +1901,13 @@ spec:
                               - WaitingForNode
                               - Succeeded
                               - Failed
+                              type: string
+                            targetDatacenter:
+                              description: |-
+                                targetDatacenter is the frozen destination datacenter. When set, it must
+                                be non-empty and at most 253 characters. VMotion claims require this field.
+                              maxLength: 253
+                              minLength: 1
                               type: string
                             targetDatastore:
                               description: |-

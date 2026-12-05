@@ -431,6 +431,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) hasTargetVCenterConfiguration
 		return false, nil
 	}
 
+	if err := openshift.ValidateTargetFailureDomains(infra.Spec.PlatformSpec.VSphere.FailureDomains, migration.Spec.FailureDomains); err != nil {
+		return false, err
+	}
 	targetServers := make(map[string]bool, len(migration.Spec.FailureDomains))
 	for _, vc := range infra.Spec.PlatformSpec.VSphere.VCenters {
 		targetServers[vc.Server] = true
