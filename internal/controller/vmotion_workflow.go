@@ -176,6 +176,13 @@ func nextHotWorker(s *migrationv1alpha1.NodeMigrationStatus) (*migrationv1alpha1
 	if s.Workers == nil {
 		return nil, fmt.Errorf("selecting Hot worker: frozen worker list is missing")
 	}
+	if s.ControlPlane != nil {
+		for _, n := range s.ControlPlane.Nodes {
+			if n.State != migrationv1alpha1.NodeMigrationStatePending && n.State != migrationv1alpha1.NodeMigrationStateSucceeded {
+				return nil, fmt.Errorf("selecting Hot worker: control-plane work is in flight or failed")
+			}
+		}
+	}
 	var active *migrationv1alpha1.NodeMigrationProgress
 	var pending []*migrationv1alpha1.NodeMigrationProgress
 	for i := range s.Workers.Nodes {
