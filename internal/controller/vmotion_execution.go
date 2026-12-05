@@ -95,8 +95,8 @@ func terminalVMotionObservation(state migrationv1alpha1.NodeMigrationObservation
 	return state == migrationv1alpha1.NodeMigrationObservationSucceeded || state == migrationv1alpha1.NodeMigrationObservationFailed
 }
 
-// submitVMotionAction is reserved for the future admitted node workflow, after
-// fresh health/drain/feasibility gates. No production workflow calls it yet.
+// submitVMotionAction follows the private worker workflow's fresh admission,
+// drain and feasibility gates. The public selector does not call that workflow.
 // Only a newly acknowledged claim can reach the mutating backend, even if a
 // concurrent pause follows that claim (pause policy A).
 func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx context.Context, expected *migrationv1alpha1.VmwareCloudFoundationMigration, nodeName string, kind migrationv1alpha1.NodeMigrationActionKind, backend vsphere.VMotionMutationBackend) error {
@@ -123,6 +123,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 		if node == nil || node.NodeUID == "" || node.VMBIOSUUID == "" {
 			return false, fmt.Errorf("claiming VMotion action: node identity is not frozen")
 		}
+		if !reflect.DeepEqual(node, vmotionActionNode(expected.Status.NodeMigration, nodeName)) {
+			return false, nil
+		}
 		if _, err := targetVMotionPlacement(latest, node); err != nil {
 			return false, err
 		}
@@ -148,6 +151,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 			owner = s.FrozenPlan.DestinationVCenter
 		}
 		now := metav1.Now()
+		if node.State == migrationv1alpha1.NodeMigrationStatePreparing && s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeHot {
+			node.State = migrationv1alpha1.NodeMigrationStateMigrating
+			node.LastTransitionTime = &now
+		}
 		deadline := metav1.NewTime(now.Add(vmotionActionTimeout))
 		s.ActiveAction = &migrationv1alpha1.NodeMigrationAction{
 			ActionID: string(uuid.NewUUID()), ExecutionID: s.ExecutionID, Kind: kind,
@@ -419,6 +426,31 @@ func hasVMotionAction(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool 
 	return s != nil && s.Type == migrationv1alpha1.NodeMigrationTypeVMotion && s.ActiveAction != nil
 }
 
+func hasBoundHotWorkerRelocation(s *migrationv1alpha1.NodeMigrationStatus, n *migrationv1alpha1.NodeMigrationProgress) bool {
+	a := s.ActiveAction
+	return a != nil && n.RelocationOutcome != nil && a.Kind == migrationv1alpha1.NodeMigrationActionRelocateVM && a.NodeName == n.Name && a.NodeUID == n.NodeUID &&
+		a.VMBIOSUUID == n.VMBIOSUUID && a.ObservationState == migrationv1alpha1.NodeMigrationObservationSucceeded && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded
+}
+
+// hotWorkerActionCanAdvance hands a terminal success to recovery, not a new
+// action claim. Paused, stale, failed and ambiguous executions stay observed.
+func hotWorkerActionCanAdvance(expected, latest *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+	if !sameVMotionExecution(expected, latest) || !canClaimVMotionAction(latest, expected) {
+		return false
+	}
+	s := latest.Status.NodeMigration
+	a := s.ActiveAction
+	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot || s.Workers == nil || a == nil || a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM || a.ObservationState != migrationv1alpha1.NodeMigrationObservationSucceeded {
+		return false
+	}
+	for _, n := range s.Workers.Nodes {
+		if n.Name == a.NodeName && n.RelocationOutcome != nil && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) reconcileVMotionAction(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, ctrl.Result, error) {
 	if !hasVMotionAction(m) || (!m.DeletionTimestamp.IsZero() && m.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == allowDeletionAnnotationValue) {
 		return false, ctrl.Result{}, nil
@@ -432,6 +464,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileVMotionAction(ctx co
 	latest := &migrationv1alpha1.VmwareCloudFoundationMigration{}
 	if err := r.permissionReader().Get(ctx, client.ObjectKeyFromObject(m), latest); err != nil {
 		return true, ctrl.Result{}, err
+	}
+	if hotWorkerActionCanAdvance(m, latest) {
+		*m = *latest
+		return false, ctrl.Result{}, nil
 	}
 	if latest.Spec.NodeMigration != nil && latest.Spec.NodeMigration.RecoveryRequest != nil {
 		if err := r.recheckVMotionRecovery(ctx, latest, r.VMotionRecoveryCheck); err != nil {
