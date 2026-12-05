@@ -13,6 +13,16 @@ import (
 	"github.com/openshift/vcf-migration-operator/internal/vsphere"
 )
 
+func TestHotWorkersBlockControlPlaneWorkInFlight(t *testing.T) {
+	s := &migrationv1alpha1.NodeMigrationStatus{
+		Workers:      &migrationv1alpha1.RoleMigrationStatus{Nodes: []migrationv1alpha1.NodeMigrationProgress{{Name: "pending-worker", RequestedMode: migrationv1alpha1.VMotionModeHot, State: migrationv1alpha1.NodeMigrationStatePending}}},
+		ControlPlane: &migrationv1alpha1.RoleMigrationStatus{Nodes: []migrationv1alpha1.NodeMigrationProgress{{Name: "active-control-plane", State: migrationv1alpha1.NodeMigrationStatePreparing}}},
+	}
+	if _, err := nextHotWorker(s); err == nil {
+		t.Fatal("worker selected while control-plane preparation is in flight")
+	}
+}
+
 func TestHotWorkerPermissionRejectsConcurrentProgress(t *testing.T) {
 	r, m, _ := newHotRecoveryFixture(t)
 	guard := r.hotWorkerContext(context.Background(), m)
