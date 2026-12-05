@@ -22,19 +22,25 @@ queue or dependency. Persist workflow evidence with bounded API fields rather
 than overloading human-readable messages. No shutdown, power-on, control-plane
 mutation, source cleanup or selector enablement.
 
-## Required prerequisite changes found in source
+## Implemented prerequisites and integration
 
-- `reconcileVMotionAction` currently consumes reconciliation even after terminal
-  success. Adjust handoff so completed-action observation can advance worker
-  recovery without permitting a second claim or weakening pause observation.
-- `VMotionVM` currently has no observed datastore/network paths. Extend the
-  internal read-only observation contract and native adapter so destination
-  verification checks frozen pool, datastore, network and host-cluster ownership,
-  not just BIOS UUID and power. Update affected fake backends and fixtures.
-- Add bounded per-node recovery Lease UID/renewTime baseline to status and
-  regenerate DeepCopy/CRD/bundle artifacts. Capture baseline after verified
-  relocation, not before submission. Require same Lease UID and a newer renewal;
-  a replaced Lease or Node cannot establish recovery.
+- `reconcileVMotionAction` hands matching terminal Hot worker success to recovery
+  only while Running. Pause, stale evidence, failures and interventions cannot
+  authorize a new claim. Hot claims persist Migrating atomically with the action.
+- `VMotionVM` observations include pool/datastore/network paths and host ownership.
+  Destination verification requires all frozen placement evidence, not just UUID
+  and power. The native adapter and focused fixtures were updated.
+- Per-node status carries bounded Lease UID/renewTime/recovery-start fields;
+  DeepCopy/CRD/bundle artifacts are generated. The private workflow captures its
+  baseline after verified relocation and requires a strictly newer same-Lease
+  renewal after recovery start. Replaced Leases/Nodes cannot establish continuity.
+- `reconcileHotWorkers` integrates serial admission, checkpointed preparation,
+  guarded cordon/eviction, repeated feasibility, existing claims and recovery.
+  Recovery expiry persists intervention; it does not reset the deadline or replay.
+  Namespace/deployment identity and required clients must be supplied explicitly.
+  `migrateStorage: true` remains blocked until storage-plan integration is added.
+- Public dispatch remains planning-only, with no production caller/bootstrap for
+  the private worker workflow. Details: `docs/dev/hot-worker-workflow.md`.
 
 Safety boundaries: user subsequently authorized fixing FD-topology and
 zero-consumer readiness gaps. Shared collision validation and nonzero required

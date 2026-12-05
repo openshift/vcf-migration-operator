@@ -128,18 +128,15 @@ Implementation details and boundaries: [`docs/dev/vmotion-execution.md`](../../d
 Retain the current branch and prerequisite commits. Author tests as useful, but
 do not execute tests; run lint and build. Keep unrelated working-tree edits.
 
-**Known gaps explicitly deferred by the user; document, do not fix in this pass:**
+**Previously deferred gaps (subsequently authorized and fixed in `d58a768a1`):**
 
-- `InfrastructureManager.AddTargetVCenter` skips same-name failure domains
-  without verifying their topology matches the intended destination.
-- `PodManager.CheckVSpherePodsReady` can report readiness when required
-  components have zero matching pods; required-component discovery needs
-  version-specific qualification across the intended OCP range.
+- Same-name failure-domain configuration/topology collisions now reject before preparation writes, including the configuration-present fast path.
+- Readiness now requires nonzero CCM/CCM-operator/KCM groups; CCM selector variants aggregate. Optional storage/CSI absence still requires normal management-state admission. Selector coverage needs live qualification.
 
-The checklist below remains the full PR 5 acceptance boundary. Deferring these
-gaps does not satisfy that boundary: preparation/availability lab checks may
-proceed, but do not claim safe migration readiness or enable VM disruption based
-on the existing readiness result. PRs 6–8 remain separate orchestration work.
+The checklist below remains the full PR 5 acceptance boundary. Static fixes do
+not satisfy its reload/runtime qualification gate: preparation/availability lab
+checks may proceed, but do not infer safe migration readiness. PR 6 private
+orchestration is implemented; PRs 7–8 remain separate role/mode safety work.
 
 **Files:** `internal/controller/vmwarecloudfoundationmigration_controller.go`, existing `internal/openshift/` configuration/pod helpers and tests, `config/manager/manager.yaml`, `config/default/`, `config/rbac/`, OLM files under `config/manifests/` and `bundle/`.
 
@@ -158,8 +155,8 @@ on the existing readiness result. PRs 6–8 remain separate orchestration work.
 - Configured two replicas, required cross-node anti-affinity, a two-node-compatible rolling update strategy and matching PDB. Regenerated direct-install RBAC and OLM bundle, adding read-only ReplicaSet/PDB access.
 - Authored checkpoint/availability tests and adapted existing multisite fixtures. No Go tests or race tests executed, per explicit user instruction.
 - `make lint`, Go manager build, `git diff --check`, direct-install Kustomize rendering and bundle generation/validation passed. Bundle validator retained missing example/minKubeVersion warnings; local SDK builder metadata is v1.42.3.
-- Both user-deferred gaps remain unchanged. Static-pod mirror deletion and consumer reload effectiveness still need qualification. VMotion remains planning-only; shared preparation is not newly wired into the VMotion selector.
-- No live cluster changes, independent review, commits or pushes. Author static review only. This is preparation/HA foundation, not satisfaction of the full PR 5 merge gate or end-to-end migration readiness. See `docs/dev/preparation-availability.md`.
+- Both previously deferred checks are implemented. Static-pod mirror deletion and consumer reload effectiveness still need qualification. Public VMotion remains planning-only; private PR 6 orchestration now consumes preparation and availability.
+- Foundations and follow-up checks are committed locally; no live cluster changes, independent review or pushes. Tests remain unexecuted. This is not satisfaction of the full PR 5 runtime merge gate. See `docs/dev/preparation-availability.md`.
 
 ## PR 6 — Hot worker orchestration
 
@@ -167,12 +164,14 @@ on the existing readiness result. PRs 6–8 remain separate orchestration work.
 
 **Files:** new `internal/controller/vmotion_workflow.go` and focused tests; reuse existing OpenShift drain/cordon helpers only after checking their mutation guards.
 
-- [ ] Implement workers-only Hot flow in stable order: protected drain → fresh admission/recheck → durable claim → relocate → verify destination VM identity/placement → fresh Node identity/heartbeat recovery → restore only migration-owned scheduling changes.
-- [ ] Enforce one workflow/action in flight cluster-wide and keep the CR execution/plan frozen across restart and pause.
-- [ ] Keep control-plane nodes and Cold-only operations blocked in this PR. Do not enable the full VMotion selector before PR 7 and PR 8 satisfy the selected mode's entire worker/control-plane contract.
+- [x] Implement private workers-only Hot flow in stable order: protected drain → fresh admission/recheck → durable claim → relocate → verify destination VM identity/placement → fresh Node identity/heartbeat recovery → restore only migration-owned scheduling changes.
+- [x] Implement single workflow/action admission and frozen execution guards. Restart/pause cases are authored, not runtime-qualified.
+- [x] Keep control-plane nodes and Cold-only operations blocked in this PR. Public VMotion selector stays planning-only; no production caller of the private worker workflow is installed.
 - [ ] Test PDB refusal, pause at each boundary, leader restart, identity drift, stale Ready/no fresh heartbeat, original cordon preservation, and assert Hot never calls shutdown or power-off.
 
-**Merge gate:** Worker Hot orchestration is safe under tests but remains unavailable as a supported end-to-end mode until control-plane and release gates are met.
+**Implementation record:** Private Hot worker orchestration, terminal-success handoff, typed eviction, repeated health/ownership/feasibility admission, destination verification and post-relocation Lease recovery are implemented. See `docs/dev/hot-worker-workflow.md`. Lint/build/packaging are checked; tests are authored but not executed by user instruction.
+
+**Merge gate (not satisfied by static validation):** Worker Hot orchestration must be safe under tests and remains unavailable as a supported end-to-end mode until control-plane and release gates are met.
 
 ## PR 7 — Control-plane safety and orchestration
 

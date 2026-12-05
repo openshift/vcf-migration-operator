@@ -2,8 +2,9 @@
 
 Target live-lab range: OCP 4.20–5.1. This is a qualification target, not verified
 support. VMotion remains planning-only: this change does not wire the native
-backend, drain Nodes, submit VM actions, or enable source cleanup. PR 6 must
-integrate preparation and availability admission with Hot worker orchestration.
+backend, drain Nodes, submit VM actions, or enable source cleanup through public
+dispatch. PR 6 now consumes these primitives in its private Hot worker workflow;
+see `hot-worker-workflow.md`. Production dispatch remains planning-only.
 
 ## Preparation checkpoints
 
@@ -53,8 +54,9 @@ matching PDB permitting disruption, and a nonterminating Ready/Running pod on a
 different Ready Node. Pod → ReplicaSet → Deployment UID ownership is checked.
 Missing resources block; API errors are returned. RBAC adds read-only ReplicaSet
 and PDB access. The gate must be called immediately before disruption and does
-not replace normal eviction/PDB enforcement. It is not yet wired to a node drain,
-because node orchestration remains disabled.
+not replace normal eviction/PDB enforcement. The private Hot worker workflow
+calls it before cordon/drain and again before claim; no production selector calls
+that workflow yet.
 
 ## Known gaps and live-lab boundary
 
@@ -82,7 +84,9 @@ Additional qualifications before VM execution:
 - Exercise standby readiness, leader eviction/takeover and durable action resume
   without duplicate VM submission. PDB and anti-affinity alone do not prove this.
 - Existing `MultiSiteConfigured=True` conditions do not automatically re-enter
-  preparation on subsequent config drift; PR 6 must revalidate before admission.
+  preparation on subsequent config drift. The private Hot worker workflow checks
+  the current revision and replacement evidence on each admission and blocks
+  drift after workflow preparation rather than repairing it during disruption.
 
 The current VMotion path deliberately stays blocked from disruptive execution.
 These changes support initial installation/availability checks in a disposable
