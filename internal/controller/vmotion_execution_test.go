@@ -102,7 +102,7 @@ func newVMotionExecutionFixture(t *testing.T, hooks interceptor.Funcs) (*VmwareC
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(m).WithStatusSubresource(m).WithInterceptorFuncs(hooks).Build()
-	r := &VmwareCloudFoundationMigrationReconciler{Client: c, APIReader: c}
+	r := &VmwareCloudFoundationMigrationReconciler{Client: c, APIReader: c, StorageController: &fakeStorageController{}}
 	return r, readExecution(t, r, m)
 }
 
@@ -573,6 +573,7 @@ func TestVMotionClaimGuards(t *testing.T) {
 		{"unsupported name", func(m *migrationv1alpha1.VmwareCloudFoundationMigration) { m.Name = "other" }, migrationv1alpha1.NodeMigrationActionRelocateVM},
 		{"hot shutdown", func(m *migrationv1alpha1.VmwareCloudFoundationMigration) {
 			m.Status.NodeMigration.FrozenPlan.Mode = migrationv1alpha1.VMotionModeHot
+			m.Status.NodeMigration.Workers.Nodes[0].ShutdownOutcome = nil
 			m.Spec.NodeMigration.Workers.VMotion.Mode = migrationv1alpha1.VMotionModeHot
 			m.Spec.NodeMigration.ControlPlane.VMotion.Mode = migrationv1alpha1.VMotionModeHot
 		}, migrationv1alpha1.NodeMigrationActionShutdownGuest},
@@ -588,9 +589,11 @@ func TestVMotionClaimGuards(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
+				saved := m.Status.DeepCopy()
 				if err := r.Update(context.Background(), m); err != nil {
 					t.Fatal(err)
 				}
+				m.Status = *saved
 				if err := r.Status().Update(context.Background(), m); err != nil {
 					t.Fatal(err)
 				}
@@ -599,7 +602,10 @@ func TestVMotionClaimGuards(t *testing.T) {
 				t.Fatal("forbidden VM mutation")
 				return acknowledgedRelocation()
 			}}
-			_ = r.submitVMotionAction(context.Background(), m, executionTestNode, tt.kind, b)
+			err := r.submitVMotionAction(context.Background(), m, executionTestNode, tt.kind, b)
+			if tt.name == "hot shutdown" && (err == nil || !strings.Contains(err.Error(), "Hot mode permits relocation only")) {
+				t.Fatalf("submitVMotionAction: expected Hot-only guard, got %v", err)
+			}
 			if readExecution(t, r, m).Status.NodeMigration.ActiveAction != nil {
 				t.Fatal("forbidden claim persisted")
 			}

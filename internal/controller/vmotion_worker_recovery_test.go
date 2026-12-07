@@ -29,7 +29,7 @@ func TestHotWorkerRecoveryRequiresFreshBoundLease(t *testing.T) {
 		{name: "Lease ownership missing", mutate: func(_ *corev1.Node, l *coordinationv1.Lease) { l.OwnerReferences = nil }, blocked: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			now := metav1.Now()
+			now := metav1.NewMicroTime(time.Now())
 			baseline := metav1.NewMicroTime(now.Time)
 			frozen := &migrationv1alpha1.NodeMigrationProgress{Name: "worker", NodeUID: "node", ProviderID: "provider",
 				RecoveryLeaseUID: "lease", RecoveryLeaseRenewTime: &baseline, RecoveryStartedAt: &now}

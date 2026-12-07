@@ -87,7 +87,7 @@ func TestHotWorkerRecoveryDeadlinePersistsIntervention(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = readExecution(t, r, m)
-	expired := metav1.NewTime(time.Now().Add(-7 * time.Hour))
+	expired := metav1.NewMicroTime(time.Now().Add(-7 * time.Hour))
 	m.Status.NodeMigration.Workers.Nodes[0].RecoveryStartedAt = &expired
 	if err := r.Status().Update(context.Background(), m); err != nil {
 		t.Fatal(err)
@@ -107,10 +107,12 @@ func TestHotWorkerRecoveryDeadlinePersistsIntervention(t *testing.T) {
 
 func TestHotWorkerRecoveryRejectsLeaseReplacement(t *testing.T) {
 	r, m, backend := newHotRecoveryFixture(t)
-	if _, err := r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment"); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment"); err != nil {
+			t.Fatal(err)
+		}
+		m = readExecution(t, r, m)
 	}
-	m = readExecution(t, r, m)
 	leases := r.KubeClient.CoordinationV1().Leases("kube-node-lease")
 	lease, err := leases.Get(context.Background(), executionTestNode, metav1.GetOptions{})
 	if err != nil {

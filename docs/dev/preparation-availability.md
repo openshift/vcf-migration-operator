@@ -12,7 +12,9 @@ The existing `ensureMultiSiteConfigured` path still adds destination credentials
 vCenter/failure-domain entries and cloud-provider configuration while preserving
 source entries. After those writes, it snapshots affected MCO/vSphere pod names
 and UIDs and persists `migration.openshift.io/consumer-reload` on the migration
-before deleting any pods.
+before deleting any pods. Missing MCO matches block checkpoint persistence;
+legacy checkpoints lacking MCO evidence are refreshed rather than trusted solely
+because their configuration revision matches.
 
 The checkpoint revision hashes the vSphere Infrastructure spec, ConfigMap identity
 and resourceVersion, both credential Secret identities/resourceVersions and the

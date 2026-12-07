@@ -769,7 +769,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		waitingForPods = checkpoint.Revision == revision
+		waitingForPods = checkpoint.Revision == revision && hasMCOCheckpoint(checkpoint)
 	}
 
 	if !waitingForPods {

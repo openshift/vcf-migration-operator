@@ -810,7 +810,7 @@ type RoleMigrationStatus struct {
 	// pending is nodes not yet started.
 	// +optional
 	Pending int32 `json:"pending,omitempty"`
-	// inProgress is nodes in Preparing, Migrating, or WaitingForNode.
+	// inProgress is nodes in Preparing, Aborting, Migrating, or WaitingForNode.
 	// +optional
 	InProgress int32 `json:"inProgress,omitempty"`
 	// succeeded is nodes in Succeeded.
@@ -829,9 +829,9 @@ type RoleMigrationStatus struct {
 }
 
 // NodeMigrationState is the coarse node-local migration state. Allowed values
-// are `Pending`, `Preparing`, `Migrating`, `WaitingForNode`, `Succeeded`, and
+// are `Pending`, `Preparing`, `Aborting`, `Migrating`, `WaitingForNode`, `Succeeded`, and
 // `Failed`.
-// +kubebuilder:validation:Enum=Pending;Preparing;Migrating;WaitingForNode;Succeeded;Failed
+// +kubebuilder:validation:Enum=Pending;Preparing;Aborting;Migrating;WaitingForNode;Succeeded;Failed
 type NodeMigrationState string
 
 // NodeMigrationSchedulingState is the recorded pre-migration scheduling state.
@@ -852,6 +852,8 @@ const (
 	// NodeMigrationStatePreparing covers pre-action checks and scheduling preparation;
 	// it does not imply that only Cold mode drains or cordons.
 	NodeMigrationStatePreparing NodeMigrationState = "Preparing"
+	// NodeMigrationStateAborting restores owned scheduling before stopping at Failed.
+	NodeMigrationStateAborting NodeMigrationState = "Aborting"
 	// NodeMigrationStateMigrating is RelocateVM_Task running.
 	NodeMigrationStateMigrating NodeMigrationState = "Migrating"
 	// NodeMigrationStateWaitingForNode is the VM on the target; kubelet not Ready yet.
@@ -998,9 +1000,10 @@ type NodeMigrationProgress struct {
 	// a strictly later renewal from the same Lease and preserved Node identity.
 	// +optional
 	RecoveryLeaseRenewTime *metav1.MicroTime `json:"recoveryLeaseRenewTime,omitempty"`
-	// recoveryStartedAt bounds recovery waiting without resetting on retries.
+	// recoveryStartedAt bounds recovery waiting independently of placement/Lease
+	// observation and preserves microsecond precision across status writes.
 	// +optional
-	RecoveryStartedAt *metav1.Time `json:"recoveryStartedAt,omitempty"`
+	RecoveryStartedAt *metav1.MicroTime `json:"recoveryStartedAt,omitempty"`
 }
 
 // VolumeDataMigrationStrategy selects how CNS volume data is migrated.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -23,21 +24,13 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
 	defer cancel()
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
-	if backend == nil || m.Status.NodeMigration == nil || m.Status.NodeMigration.FrozenPlan == nil {
-		return wait, fmt.Errorf("reconciling Hot workers: backend or frozen execution is missing")
+	if backend == nil {
+		return wait, fmt.Errorf("reconciling Hot workers: backend is missing")
 	}
-	if !sameVMotionExecution(m, m) {
-		return wait, fmt.Errorf("reconciling Hot workers: frozen execution identity is incomplete")
+	if err := validateHotWorkerExecution(m); err != nil {
+		return wait, err
 	}
 	s := m.Status.NodeMigration
-	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot {
-		return wait, fmt.Errorf("reconciling Hot workers: only Hot mode is supported")
-	}
-	if hasVMotionAction(m) {
-		if err := validateVMotionActionIdentity(m); err != nil {
-			return wait, err
-		}
-	}
 	n, err := nextHotWorker(s)
 	if err != nil {
 		return wait, err
@@ -73,6 +66,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 	if s.ActiveAction == nil && allHotWorkersPending(s) && !hotWorkerPreparationRecorded(m) {
 		return wait, r.prepareHotWorkers(ctx, m)
 	}
+	if n.State == migrationv1alpha1.NodeMigrationStateAborting {
+		return wait, r.finishHotWorkerAbort(ctx, m, n)
+	}
 	if n.RelocationOutcome != nil {
 		if !hasBoundHotWorkerRelocation(s, n) {
 			return wait, fmt.Errorf("reconciling Hot workers: relocation success is not bound to active action")
@@ -83,6 +79,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		return wait, fmt.Errorf("reconciling Hot workers: operation evidence is missing; refusing replay")
 	}
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
+		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
+			return wait, r.beginHotWorkerAbort(ctx, m, n, err)
+		}
 		return wait, err
 	}
 	if n.State == migrationv1alpha1.NodeMigrationStatePending {
@@ -94,6 +93,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		})
 	}
 	return r.relocateHotWorker(ctx, m, n, backend, namespace, deployment)
+}
+
+func validateHotWorkerExecution(m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
+	if !sameVMotionExecution(m, m) {
+		return fmt.Errorf("reconciling Hot workers: frozen execution identity is incomplete")
+	}
+	if m.Status.NodeMigration.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot {
+		return fmt.Errorf("reconciling Hot workers: only Hot mode is supported")
+	}
+	if hasVMotionAction(m) {
+		return validateVMotionActionIdentity(m)
+	}
+	return nil
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) hotWorkerContext(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) context.Context {
@@ -122,7 +134,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 	// Repeat admission after eviction; no status transition separates this check
 	// from the durable claim. Only the claim owner can submit the relocation.
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
-		return wait, err
+		return wait, r.beginHotWorkerAbort(ctx, m, n, err)
 	}
 	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
 	if err != nil || !drained {
@@ -132,6 +144,34 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 		return wait, err
 	}
 	return wait, nil
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) beginHotWorkerAbort(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, cause error) error {
+	klog.FromContext(ctx).Error(cause, "aborting Hot worker before relocation", "node", n.Name)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmotionReadTimeout)
+	defer cancel()
+	return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
+		now := metav1.Now()
+		current.State = migrationv1alpha1.NodeMigrationStateAborting
+		current.LastTransitionTime = &now
+		current.Message = "pre-claim admission failed; restoring owned scheduling before stopping"
+	})
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) finishHotWorkerAbort(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) error {
+	if n.RelocationOutcome != nil || (m.Status.NodeMigration.ActiveAction != nil && m.Status.NodeMigration.ActiveAction.NodeName == n.Name) {
+		return fmt.Errorf("aborting Hot worker: action evidence forbids pre-claim abort")
+	}
+	if err := openshift.NewNodeMigrationManager(r.KubeClient).RestoreScheduling(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID, n.OriginalSchedulingState == migrationv1alpha1.NodeMigrationSchedulingStateSchedulable); err != nil {
+		return err
+	}
+	return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
+		now := metav1.Now()
+		current.State = migrationv1alpha1.NodeMigrationStateFailed
+		current.CompletedAt = &now
+		current.LastTransitionTime = &now
+		current.Message = "pre-claim admission aborted; scheduling restored if owned; create a new execution after correcting admission"
+	})
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) prepareHotWorkers(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
@@ -164,6 +204,10 @@ func allHotWorkersPending(s *migrationv1alpha1.NodeMigrationStatus) bool {
 }
 
 func hotWorkerPreparationRecorded(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
+	checkpoint, err := readPreparationCheckpoint(m)
+	if err != nil || !hasMCOCheckpoint(checkpoint) {
+		return false
+	}
 	for _, c := range m.Status.Conditions {
 		if c.Type == migrationv1alpha1.ConditionMultiSiteConfigured {
 			return c.Status == metav1.ConditionTrue && c.ObservedGeneration == m.Generation
@@ -193,7 +237,7 @@ func nextHotWorker(s *migrationv1alpha1.NodeMigrationStatus) (*migrationv1alpha1
 		switch n.State {
 		case migrationv1alpha1.NodeMigrationStatePending:
 			pending = append(pending, n)
-		case migrationv1alpha1.NodeMigrationStatePreparing, migrationv1alpha1.NodeMigrationStateMigrating, migrationv1alpha1.NodeMigrationStateWaitingForNode:
+		case migrationv1alpha1.NodeMigrationStatePreparing, migrationv1alpha1.NodeMigrationStateAborting, migrationv1alpha1.NodeMigrationStateMigrating, migrationv1alpha1.NodeMigrationStateWaitingForNode:
 			if active != nil {
 				return nil, fmt.Errorf("selecting Hot worker: multiple workers are in flight")
 			}
@@ -248,7 +292,33 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateHotWorker(ctx context.C
 	return err
 }
 
+func (r *VmwareCloudFoundationMigrationReconciler) expireHotWorkerRecovery(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) error {
+	err := r.updateVMotionExecution(ctx, m, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
+		if !canClaimVMotionAction(latest, m) || !reflect.DeepEqual(vmotionActionNode(latest.Status.NodeMigration, n.Name), n) {
+			return false, errExecutionStopped
+		}
+		setVMotionIntervention(latest.Status.NodeMigration, "WorkerRecoveryDeadlineExceeded", metav1.Now())
+		return true, nil
+	})
+	if err == nil && r.Recorder != nil {
+		r.Recorder.Eventf(m, nil, "Warning", "WorkerRecoveryDeadlineExceeded", "WorkerRecovery", "Hot worker %s requires recovery intervention", n.Name)
+	}
+	return err
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionReadOnlyBackend) error {
+	if n.RecoveryStartedAt == nil {
+		return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
+			boundary := metav1.NewMicroTime(time.Now().UTC().Truncate(time.Microsecond).Add(time.Microsecond))
+			now := metav1.Now()
+			current.RecoveryStartedAt = &boundary
+			current.State = migrationv1alpha1.NodeMigrationStateWaitingForNode
+			current.LastTransitionTime = &now
+		})
+	}
+	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
+		return r.expireHotWorkerRecovery(ctx, m, n)
+	}
 	readCtx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
 	defer cancel()
 	observed, err := backend.InspectVM(readCtx, m.Status.NodeMigration.FrozenPlan.DestinationVCenter, n.TargetDatacenter, n.VMBIOSUUID)
@@ -269,10 +339,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err := validateHotWorkerLease(n, node, lease); err != nil {
 		return err
 	}
-	if n.RecoveryStartedAt == nil {
+	if n.RecoveryLeaseUID == "" {
 		return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
 			now := metav1.Now()
-			current.RecoveryStartedAt = &now
 			current.RecoveryLeaseUID = lease.UID
 			current.RecoveryLeaseRenewTime = lease.Spec.RenewTime.DeepCopy()
 			current.State = migrationv1alpha1.NodeMigrationStateWaitingForNode
@@ -280,24 +349,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 			current.TargetInventoryPath = observed.InventoryPath
 		})
 	}
-	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
-		err := r.updateVMotionExecution(ctx, m, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
-			if !canClaimVMotionAction(latest, m) || !reflect.DeepEqual(vmotionActionNode(latest.Status.NodeMigration, n.Name), n) {
-				return false, errExecutionStopped
-			}
-			setVMotionIntervention(latest.Status.NodeMigration, "WorkerRecoveryDeadlineExceeded", metav1.Now())
-			return true, nil
-		})
-		if err == nil && r.Recorder != nil {
-			r.Recorder.Eventf(m, nil, "Warning", "WorkerRecoveryDeadlineExceeded", "WorkerRecovery", "Hot worker %s requires recovery intervention", n.Name)
-		}
-		return err
-	}
 	ready, err := hotWorkerRecovered(n, node, lease)
 	if err != nil || !ready {
 		return err
 	}
-	if err := openshift.NewNodeMigrationManager(r.KubeClient).RestoreScheduling(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID, n.OriginalSchedulingState == migrationv1alpha1.NodeMigrationSchedulingStateSchedulable); err != nil {
+	if err := openshift.NewNodeMigrationManager(r.KubeClient).RestoreReadyScheduling(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID, n.OriginalSchedulingState == migrationv1alpha1.NodeMigrationSchedulingStateSchedulable); err != nil {
+		return err
+	}
+	node, err = r.KubeClient.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	ready, err = hotWorkerRecovered(n, node, lease)
+	if err != nil || !ready {
 		return err
 	}
 	return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {

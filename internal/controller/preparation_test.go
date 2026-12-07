@@ -58,7 +58,7 @@ func TestConsumerReloadCheckpointPersistsBeforeDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if checkpoint.Revision == "" || len(checkpoint.Pods) != 1 {
+	if checkpoint.Revision == "" || len(checkpoint.Pods) != 2 {
 		t.Fatalf("unexpected checkpoint %+v", checkpoint)
 	}
 	if _, err := kube.CoreV1().Pods(ccoNamespace).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {

@@ -133,6 +133,10 @@ func TestHotWorkerRecoverySurvivesReconcileAndRequiresNewLeaseRenewal(t *testing
 
 func TestHotWorkerTerminalActionHandsOffWithoutResubmission(t *testing.T) {
 	r, m, backend := newHotRecoveryFixture(t)
+	backend.submit = func(context.Context) (vsphere.VMotionSubmission, error) {
+		t.Fatal("terminal handoff replayed relocation")
+		return vsphere.VMotionSubmission{}, nil
+	}
 	r.VMotionBackend = backend
 	stop, result, err := r.reconcileVMotionAction(context.Background(), m)
 	if err != nil || stop || !result.IsZero() {
