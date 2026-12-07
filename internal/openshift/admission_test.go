@@ -39,7 +39,7 @@ func TestValidateTargetFailureDomains(t *testing.T) {
 }
 
 func TestRequiredConsumersAggregateAlternativeSelectors(t *testing.T) {
-	for _, variant := range []string{"k8s-app", "app"} {
+	for _, variant := range []string{"k8s-app", "infrastructure.openshift.io/cloud-controller-manager"} {
 		for _, missing := range []string{"", ccmPodsNamespace, ccmOperatorNamespace, kcmPodsNamespace} {
 			t.Run(variant+"/"+missing, func(t *testing.T) {
 				var objects []runtime.Object
@@ -47,9 +47,12 @@ func TestRequiredConsumersAggregateAlternativeSelectors(t *testing.T) {
 					if namespace == missing {
 						continue
 					}
-					key, value := "k8s-app", "cluster-cloud-controller-manager-operator"
+					key, value := "name", "cluster-cloud-controller-manager-operator"
 					if namespace == ccmPodsNamespace {
 						key, value = variant, "vsphere-cloud-controller-manager"
+						if variant != "k8s-app" {
+							value = "CCM"
+						}
 					}
 					if namespace == kcmPodsNamespace {
 						key, value = "app", "kube-controller-manager"
