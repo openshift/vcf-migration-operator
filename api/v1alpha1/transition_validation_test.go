@@ -216,9 +216,12 @@ var _ = Describe("Migration transition validation", func() {
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
 		DeferCleanup(func() {
 			latest := &VmwareCloudFoundationMigration{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(m), latest); apierrors.IsNotFound(err) {
+			key := client.ObjectKeyFromObject(m)
+			err := k8sClient.Get(ctx, key, latest)
+			if apierrors.IsNotFound(err) {
 				return
 			}
+			Expect(err).To(Succeed(), "looking up migration %s for cleanup", key)
 			if len(latest.Finalizers) > 0 {
 				latest.Finalizers = nil
 				Expect(k8sClient.Update(ctx, latest)).To(Succeed())

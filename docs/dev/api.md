@@ -37,6 +37,12 @@ oc patch vcfm cluster -n openshift-vcf-migration --type merge \
   -p '{"spec":{"state":"Running"}}'
 ```
 
+While a storage-enabled migration is in `Running` and `status.startTime` is
+unset, the admission policy rejects spec edits that leave it in `Running`,
+including changes to `spec.nodeMigration.recoveryRequest`. Return the migration
+to `Planning` to edit the request and obtain a fresh plan before setting
+`Running` again.
+
 After `status.startTime` is set, a later live blocker does not prevent pause or
 resume. Status reports, metadata edits, and deletion are not gated by plan
 readiness. Non-storage migrations retain their existing start behavior.
@@ -58,7 +64,9 @@ The CRD enforces these rules on every installation path, including OLM:
   differs from the recorded `status.failureDomainMappings`, it can be repaired
   to exactly match the recorded pairs.
 - `spec.nodeMigration.recoveryRequest` is an operational request and can be
-  added, changed, or removed at any time; the controller validates it at runtime.
+  added, changed, or removed even after `status.startTime` is set; the
+  controller validates it at runtime. Before start, edits are subject to
+  [storage planning admission](#storage-planning-admission).
 - Rules compare against the stored object, so status in a spec update cannot
   bypass them. Metadata, finalizer, deletion, and status updates are not
   restricted, and objects started before these rules keep accepting them.
