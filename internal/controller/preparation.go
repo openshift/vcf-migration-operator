@@ -78,6 +78,15 @@ func readPreparationCheckpoint(migration *migrationv1alpha1.VmwareCloudFoundatio
 	return checkpoint, nil
 }
 
+func hasMCOCheckpoint(checkpoint preparationCheckpoint) bool {
+	for _, pod := range checkpoint.Pods {
+		if pod.Namespace == mcoNamespace && strings.HasPrefix(pod.Name, mcoPodPrefix) && pod.UID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) checkpointConsumerReload(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration) (preparationCheckpoint, error) {
 	revision, err := r.preparationRevision(ctx, migration)
 	if err != nil {
@@ -106,6 +115,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkpointConsumerReload(ctx 
 				seen[pod.UID] = true
 			}
 		}
+	}
+	if !hasMCOCheckpoint(checkpoint) {
+		return checkpoint, fmt.Errorf("snapshotting consumer pods: waiting for MCO reload evidence")
 	}
 	sort.Slice(checkpoint.Pods, func(i, j int) bool {
 		return checkpoint.Pods[i].Namespace+"/"+checkpoint.Pods[i].Name < checkpoint.Pods[j].Namespace+"/"+checkpoint.Pods[j].Name

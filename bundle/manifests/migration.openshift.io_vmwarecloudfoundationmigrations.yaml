@@ -912,7 +912,7 @@ spec:
                         format: int32
                         type: integer
                       inProgress:
-                        description: inProgress is nodes in Preparing, Migrating,
+                        description: inProgress is nodes in Preparing, Aborting, Migrating,
                           or WaitingForNode.
                         format: int32
                         type: integer
@@ -1079,8 +1079,9 @@ spec:
                               minLength: 1
                               type: string
                             recoveryStartedAt:
-                              description: recoveryStartedAt bounds recovery waiting
-                                without resetting on retries.
+                              description: |-
+                                recoveryStartedAt bounds recovery waiting independently of placement/Lease
+                                observation and preserves microsecond precision across status writes.
                               format: date-time
                               type: string
                             relocationOutcome:
@@ -1285,6 +1286,7 @@ spec:
                               enum:
                               - Pending
                               - Preparing
+                              - Aborting
                               - Migrating
                               - WaitingForNode
                               - Succeeded
@@ -1548,7 +1550,7 @@ spec:
                         format: int32
                         type: integer
                       inProgress:
-                        description: inProgress is nodes in Preparing, Migrating,
+                        description: inProgress is nodes in Preparing, Aborting, Migrating,
                           or WaitingForNode.
                         format: int32
                         type: integer
@@ -1715,8 +1717,9 @@ spec:
                               minLength: 1
                               type: string
                             recoveryStartedAt:
-                              description: recoveryStartedAt bounds recovery waiting
-                                without resetting on retries.
+                              description: |-
+                                recoveryStartedAt bounds recovery waiting independently of placement/Lease
+                                observation and preserves microsecond precision across status writes.
                               format: date-time
                               type: string
                             relocationOutcome:
@@ -1921,6 +1924,7 @@ spec:
                               enum:
                               - Pending
                               - Preparing
+                              - Aborting
                               - Migrating
                               - WaitingForNode
                               - Succeeded

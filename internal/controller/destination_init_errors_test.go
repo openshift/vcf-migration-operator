@@ -60,7 +60,8 @@ func msEnv(t *testing.T) (*VmwareCloudFoundationMigrationReconciler, *fakekube.C
 		ObjectMeta: metav1.ObjectMeta{Namespace: openshift.CloudProviderConfigMapNamespace, Name: openshift.CloudProviderConfigMapName},
 		Data:       map[string]string{"config": "global: {}"},
 	}
-	kube := fakekube.NewClientset(targetCreds, vsphereCreds, cloudConfig)
+	mco := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: mcoNamespace, Name: mcoPodPrefix + "fixture", UID: "mco-fixture"}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	kube := fakekube.NewClientset(targetCreds, vsphereCreds, cloudConfig, mco)
 
 	infra := &configv1.Infrastructure{
 		ObjectMeta: metav1.ObjectMeta{Name: testInfraName},
@@ -126,6 +127,10 @@ func seedTargetInInfra(t *testing.T, r *VmwareCloudFoundationMigrationReconciler
 
 func seedRequiredConsumers(t *testing.T, kube *fakekube.Clientset) {
 	t.Helper()
+	mco := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: mcoNamespace, Name: mcoPodPrefix + "replacement", UID: "mco-replacement"}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	if _, err := kube.CoreV1().Pods(mcoNamespace).Create(context.Background(), mco, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	seen := make(map[string]bool)
 	for _, sel := range openshift.VSpherePodsSelectors {
 		if seen[sel.Namespace] || (!strings.HasPrefix(sel.Namespace, "openshift-cloud-controller-manager") && sel.Namespace != "openshift-kube-controller-manager") {
@@ -146,7 +151,7 @@ func seedConsumerCheckpoint(t *testing.T, r *VmwareCloudFoundationMigrationRecon
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(preparationCheckpoint{Revision: revision})
+	data, err := json.Marshal(preparationCheckpoint{Revision: revision, Pods: []preparationPod{{Namespace: mcoNamespace, Name: mcoPodPrefix + "previous", UID: "previous-mco"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +187,8 @@ func TestEnsureMultiSiteConfiguredHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensureMultiSiteConfigured: %v", err)
 	}
-	if res.RequeueAfter != 15*time.Second {
-		t.Fatalf("result = %+v, want missing-consumer wait", res)
+	if res.RequeueAfter != 10*time.Second {
+		t.Fatalf("result = %+v, want original-consumer replacement wait", res)
 	}
 	seedRequiredConsumers(t, kube)
 	if _, err := r.ensureMultiSiteConfigured(context.Background(), m); err != nil {

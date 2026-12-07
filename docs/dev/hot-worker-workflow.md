@@ -14,8 +14,8 @@ enable VM relocation.
 
 ## Durable sequence
 
-- Choose pending workers by name; resume the existing Preparing/Migrating/
-  WaitingForNode worker first. Multiple active workers or failed states block.
+- Choose pending workers by name; resume the existing Preparing/Aborting/
+  Migrating/WaitingForNode worker first. Multiple active workers or failed states block.
 - Before the first worker starts, reuse shared configuration/checkpointed
   consumer preparation and persist its conditions with stale-writer guards.
 - Validate all frozen Node names, UIDs, providerIDs, BIOS UUIDs, roles, mode and
@@ -32,6 +32,12 @@ enable VM relocation.
 - Persist Preparing before disruption; preserve frozen original scheduling state.
   Cordon with execution ownership, then use UID-preconditioned policy/v1 eviction.
   Respect PDB refusal, unmanaged/emptyDir blockers and pod termination waits.
+- On pre-claim admission failure after Preparing, persist Aborting before
+  restoring scheduling. Resume Aborting without admission or re-cordon; retry
+  only restoration/status persistence, then stop at Failed. Preserve pre-existing
+  or externally owned cordons. No automatic retry/reset: repair admission and
+  explicitly recover/replan; a new execution is valid only if live topology still
+  satisfies planning (previously moved Nodes may require manual recovery).
 - Repeat admission/feasibility after drain; recheck drain before claiming.
   Atomically persist Migrating with the single durable relocation claim. Only its
   acknowledged owner submits. Existing ambiguous-outcome intervention semantics
@@ -39,14 +45,18 @@ enable VM relocation.
 - Observe the owner-scoped task. Terminal Hot worker success can hand off from
   action reconciliation to recovery; pause/stale/failed/unknown states cannot
   use that handoff to claim another operation.
+- Persist recovery start/WaitingForNode before fallible observations, independently
+  of the post-relocation Lease baseline. Store start at microsecond precision,
+  rounded forward, and check expiry before destination/Lease reads.
 - Verify destination BIOS UUID, power, pool/datastore/network paths and host/pool
   compute-resource ownership. Capture the Node-owned Lease UID/renewTime only
-  after that verification and persist WaitingForNode.
+  after that verification.
 - Require a strictly newer renewal from the same Lease, later than recovery
   start, with unchanged Node UID/providerID/worker role and Ready. Lease/Node
   replacement cannot establish continuity. Reverify destination each pass.
 - Restore only the execution-owned cordon when the frozen Node was originally
-  schedulable; preserve user cordons. Persist Succeeded and role counters.
+  schedulable; preserve user cordons. Require current Ready at the restore write
+  and revalidate Node recovery afterward before persisting Succeeded/counters.
   A six-hour recovery deadline remains fixed across retries; expiry blocks
   recovery and requires intervention rather than resubmission.
 
@@ -55,6 +65,8 @@ Running state, frozen execution, active action and worker progress. Pause permit
 submitted-action observation, not scheduling/status progression. The established
 claim policy still authorizes its single submission after claim acknowledgement.
 Individual reconciles are bounded; leader loss after a claim never grants replay.
+Known submission results get a separate bounded status-write context even if the
+mutation context expires. Persistence failure never retries the mutation.
 
 ## Validation and outstanding qualification
 

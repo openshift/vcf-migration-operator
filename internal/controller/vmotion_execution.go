@@ -176,7 +176,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 	submitCtx, cancel := context.WithDeadline(ctx, a.Deadline.Time)
 	defer cancel()
 	submission, submitErr := callVMotionMutation(submitCtx, claimed, backend)
-	return r.persistVMotionSubmission(ctx, claimed, submission, submitErr)
+	// Persist received evidence even if the mutation's context expired. This
+	// detached, bounded write grants no permission to replay the mutation.
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), vmotionReadTimeout)
+	defer persistCancel()
+	return r.persistVMotionSubmission(persistCtx, claimed, submission, submitErr)
 }
 
 func canClaimVMotionAction(latest, expected *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
