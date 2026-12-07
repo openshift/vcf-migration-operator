@@ -49,8 +49,12 @@ func TestHotWorkerCannotDisruptWithoutAdmissionClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = readExecution(t, r, m)
-	if _, err := r.reconcileHotWorkers(context.Background(), m, backend, "", ""); err == nil {
-		t.Fatal("missing admission clients or operator identity did not block worker")
+	if _, err := r.reconcileHotWorkers(context.Background(), m, backend, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	m = readExecution(t, r, m)
+	if got := m.Status.NodeMigration.Workers.Nodes[0].State; got != migrationv1alpha1.NodeMigrationStateAborting {
+		t.Fatalf("worker state = %s, want Aborting", got)
 	}
 	if len(r.KubeClient.(*fakekube.Clientset).Actions()) != 0 {
 		t.Fatal("worker admission failure reached Kubernetes disruption")

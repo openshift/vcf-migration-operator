@@ -139,7 +139,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) recordBlockedVMotionRecovery(
 			return false, nil
 		}
 		ack := latest.Status.NodeMigration.RecoveryAcknowledgement
-		if request != nil && ack != nil && ack.RequestID == request.RequestID && ack.ExecutionID == request.ExecutionID && ack.ActionID == request.ActionID {
+		active := latest.Status.NodeMigration.ActiveAction
+		if request != nil && ack != nil && active != nil && ack.RequestID == request.RequestID && ack.ExecutionID == request.ExecutionID && ack.ActionID == request.ActionID &&
+			ack.ExecutionID == latest.Status.NodeMigration.ExecutionID && ack.ActionID == active.ActionID {
 			return false, nil
 		}
 		condition := apimeta.FindStatusCondition(latest.Status.Conditions, vmotionRecoveryCondition)
