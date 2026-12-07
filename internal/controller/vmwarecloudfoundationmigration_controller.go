@@ -1743,7 +1743,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateStatus(ctx context.Cont
 			latest.Status.FailureDomainMappings = resolved
 			hasChanges = true
 		}
-		if mergeInitialNodeMigrationPlan(migration, latest, baseStatus) {
+		if mergeNodeMigrationPlan(migration, latest, baseStatus) {
 			hasChanges = true
 		}
 		// Worker MachineSet names are append-only: merge this reconcile's
@@ -1781,15 +1781,53 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateStatus(ctx context.Cont
 	return nil
 }
 
-// mergeInitialNodeMigrationPlan publishes the first frozen VMotion plan only
-// when no concurrent reconcile has already committed one.
-func mergeInitialNodeMigrationPlan(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
-	if migration.Status.NodeMigration == nil || baseStatus.NodeMigration != nil || latest.Status.NodeMigration != nil ||
-		migration.Generation != latest.Generation || migration.UID != latest.UID {
+// mergeNodeMigrationPlan publishes the first frozen plan or fills validated legacy
+// datacenters without replacing concurrent execution progress.
+func mergeNodeMigrationPlan(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
+	if migration.Status.NodeMigration == nil || migration.Generation != latest.Generation || migration.UID != latest.UID {
 		return false
 	}
-	latest.Status.NodeMigration = migration.Status.NodeMigration.DeepCopy()
-	return true
+	if baseStatus.NodeMigration == nil {
+		if latest.Status.NodeMigration != nil {
+			return false
+		}
+		latest.Status.NodeMigration = migration.Status.NodeMigration.DeepCopy()
+		return true
+	}
+	if !isVMotionDatacenterBackfillSafe(migration, latest, baseStatus) {
+		return false
+	}
+	proposed, stored := migration.Status.NodeMigration, latest.Status.NodeMigration
+	changed := false
+	for _, pair := range [][2]*migrationv1alpha1.RoleMigrationStatus{{stored.Workers, proposed.Workers}, {stored.ControlPlane, proposed.ControlPlane}} {
+		if pair[0] == nil || pair[1] == nil {
+			continue
+		}
+		for i := range pair[0].Nodes {
+			node := &pair[0].Nodes[i]
+			if node.TargetDatacenter != "" {
+				continue
+			}
+			for _, candidate := range pair[1].Nodes {
+				if candidate.Name == node.Name && candidate.TargetDatacenter != "" {
+					node.TargetDatacenter = candidate.TargetDatacenter
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func isVMotionDatacenterBackfillSafe(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
+	proposed, stored, baseline := migration.Status.NodeMigration, latest.Status.NodeMigration, baseStatus.NodeMigration
+	if proposed == nil || stored == nil || baseline == nil || proposed.FrozenPlan == nil {
+		return false
+	}
+	return proposed.Type == migrationv1alpha1.NodeMigrationTypeVMotion && proposed.PlanFingerprint != "" && stored.MigrationUID == latest.UID &&
+		proposed.ExecutionID == stored.ExecutionID && proposed.ExecutionID == baseline.ExecutionID &&
+		validateVMotionPlanStability(baseline, proposed) == nil && validateVMotionPlanStability(stored, proposed) == nil
 }
 
 // mergeStartTime validates the execution boundary before recording the first start time.

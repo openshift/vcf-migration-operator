@@ -353,6 +353,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err != nil || !ready {
 		return err
 	}
+	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
+		return r.expireHotWorkerRecovery(ctx, m, n)
+	}
 	if err := openshift.NewNodeMigrationManager(r.KubeClient).RestoreReadyScheduling(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID, n.OriginalSchedulingState == migrationv1alpha1.NodeMigrationSchedulingStateSchedulable); err != nil {
 		return err
 	}
@@ -363,6 +366,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	ready, err = hotWorkerRecovered(n, node, lease)
 	if err != nil || !ready {
 		return err
+	}
+	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
+		return r.expireHotWorkerRecovery(ctx, m, n)
 	}
 	return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
 		now := metav1.Now()
