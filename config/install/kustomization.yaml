@@ -1,0 +1,7 @@
+# Source installation includes cluster-scoped admission policies separately
+# from the namespaced operator overlay. Registry+v1 bundles cannot carry VAPs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../default
+- ../admission

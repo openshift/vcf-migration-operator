@@ -16,6 +16,61 @@
 - `nodeMigration` (`NodeMigrationSpec`, optional): selects Recreate or the VMotion API shape. When omitted, retains MachineSet/CPMS replacement. VMotion requires both roles, explicit matching Hot/Cold modes, and serial worker availability. API shape does not mean controller execution is implemented. See [Node Migration API](node-migration-api.md).
 - `storage` (`StorageMigrationSpec`, optional): configures CNS volume data migration. Can only be set when `migrateStorage` is `true`.
 
+### Storage planning admission
+
+The `config/admission` ValidatingAdmissionPolicy rejects initially setting
+`Running` with `migrateStorage: true` unless:
+
+- The existing object is in `Planning`.
+- `InfrastructurePrepared` and `StoragePlanned` are both `True` with reason
+  `Completed`, and both have `observedGeneration` equal to the existing object's
+  `metadata.generation`.
+- Only `spec.state` changes. A destination or other configuration edit requires
+  another successful planning pass before starting.
+
+Creating directly in `Running` with storage enabled is rejected. Set
+`migrateStorage: true` in `Planning`, wait for current successful conditions,
+then patch only the state:
+
+```bash
+oc patch vcfm cluster -n openshift-vcf-migration --type merge \
+  -p '{"spec":{"state":"Running"}}'
+```
+
+After `status.startTime` is set, a later live blocker does not prevent pause or
+resume. Status reports, metadata edits, and deletion are not gated by plan
+readiness. Non-storage migrations retain their existing start behavior.
+
+### Transition validation
+
+The CRD enforces these rules on every installation path, including OLM:
+
+- A migration with `migrateStorage: true` must be created in `Pending` or
+  `Planning`. Status supplied on create is discarded.
+- `migrateStorage` and `storage` can change, in either direction, only while
+  `status.startTime` is unset and both the existing and requested states are
+  `Pending` or `Planning`.
+- After `status.startTime` is set, `spec.state` can only change to `Running` or
+  `Paused`. The remaining configuration is frozen: credentials reference,
+  failure domains and their mappings, node migration engine settings, storage,
+  and the storage opt-in. Optional configuration fields cannot be added or
+  removed. Reordering mapping entries is allowed. If an existing mapping
+  differs from the recorded `status.failureDomainMappings`, it can be repaired
+  to exactly match the recorded pairs.
+- `spec.nodeMigration.recoveryRequest` is an operational request and can be
+  added, changed, or removed at any time; the controller validates it at runtime.
+- Rules compare against the stored object, so status in a spec update cannot
+  bypass them. Metadata, finalizer, deletion, and status updates are not
+  restricted, and objects started before these rules keep accepting them.
+
+An unstarted migration waiting in `Running` or `Paused` can return to
+`Planning` for configuration edits and a fresh plan.
+
+The source installer includes the policy and enforcing binding. OLM users must
+follow the [separate admission installation step](../user/install-with-olm.md#install-storage-planning-admission-validation).
+The wider transition-hardening work is described in the
+[implementation plan](../plans/migration-validation-hardening.md).
+
 ### StorageMigrationSpec
 
 - `dataMigrationStrategy` (`VolumeDataMigrationStrategy`, optional, default `Auto`): how volume data is moved. Accepts `Auto` or `Rsync`; `CnsNative` is reserved and cannot currently be selected.
@@ -78,14 +133,18 @@ The effective mapping is resolved at preflight and recorded in
 `status.failureDomainMappings`; every later phase uses the recorded value. Until the
 migration starts (`status.startTime` is unset, i.e. during `Pending` or `Planning`), the
 mapping stays editable: preflight re-runs for each spec generation and replaces the
-recorded mapping with the newly resolved one. Once the migration has started,
+recorded mapping with the newly resolved one. Once the migration has started, the CRD
+rejects adding or removing `spec.failureDomainMappings`. It permits reordering and
+repairing an existing mapping to exactly match the recorded source→destination pairs
+(see [Transition validation](#transition-validation)).
+
+The controller keeps its runtime check for objects admitted before that rule:
 `spec.failureDomainMappings` is only checked for equivalence with the recorded
-mapping: reordering the same source→destination pairs is accepted (the comparison ignores
-order), and clearing the field is tolerated (the recorded mapping keeps driving every
-later phase, and an empty recorded list short-circuits the check too). Changing an
-association, or adding or removing mappings, no longer matches the recorded mapping and is
-rejected with `Accepted=False` and reason `MappingRejected`, and no phase work runs until
-the spec matches the recorded mapping again. A migration created before the field existed
+mapping. Reordering is accepted, and a cleared field is tolerated (the recorded mapping
+keeps driving every later phase, and an empty recorded list short-circuits the check
+too). Any other difference is rejected with `Accepted=False` and reason
+`MappingRejected`, and no phase work runs until the spec matches the recorded mapping
+again. A migration created before the field existed
 (in-flight operator upgrade) recovers the mapping preflight would have recorded, so
 preflight does not need to re-run.
 

@@ -77,6 +77,13 @@ spec:
         cluster from its current VMware vCenter environment to a destination vCenter.
         The operator reconciles only the singleton named "cluster" in the
         "openshift-vcf-migration" namespace.
+
+        Once status.startTime is set, the migration configuration in spec is frozen.
+        State can change to Running or Paused, and nodeMigration.recoveryRequest
+        remains editable. An existing failureDomainMappings list can be repaired to
+        match the effective pairs recorded in status. Reordering entries is not a
+        change; optional configuration fields cannot be added or removed.
+        Metadata, finalizer, deletion, and status updates are not restricted.
       displayName: Vmware Cloud Foundation Migration
       kind: VmwareCloudFoundationMigration
       name: vmwarecloudfoundationmigrations.migration.openshift.io
@@ -111,6 +118,12 @@ spec:
     [architecture guide](https://github.com/openshift/vcf-migration-operator/blob/main/docs/dev/architecture.md).
 
     ## Before you begin
+
+    The CSV does not install the storage planning admission policy and binding.
+    Before creating a migration, follow the
+    [admission installation and verification steps](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/install-with-olm.md#install-storage-planning-admission-validation)
+    using `config/admission` from the same release or source revision as this
+    bundle. Remove those resources separately when uninstalling.
 
     The current release requires vSphere CSI storage to be removed before
     preflight validation. Review the [migration spec examples](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/spec-examples.md)

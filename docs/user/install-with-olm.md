@@ -5,6 +5,8 @@
 - OpenShift cluster running on VMware vSphere
 - Access to both source and target vCenter instances
 - Cluster admin privileges
+- Kubernetes 1.30+ with the `admissionregistration.k8s.io/v1`
+  ValidatingAdmissionPolicy API available
 - vSphere CSI storage removed from the cluster (required by preflight; see [Preflight: vSphere CSI storage](#preflight-vsphere-csi-storage) below)
 
 ## Install the Operator
@@ -67,6 +69,75 @@ spec:
   name: vcf-migration-operator
   source: vcf-migration-operator
   sourceNamespace: openshift-marketplace
+```
+
+## Install storage planning admission validation
+
+After OLM installs the CRDs and before creating a migration, install the
+policy and its enforcing binding. Run this from the repository checkout for
+the exact release or source revision used to build the installed bundle:
+
+```bash
+oc apply -k config/admission
+oc get validatingadmissionpolicy storage-planning.migration.openshift.io -o yaml
+oc get validatingadmissionpolicybinding storage-planning.migration.openshift.io
+```
+
+Check that the policy has no `status.typeChecking.expressionWarnings` and that
+the binding specifies `validationActions: [Deny]`. The pinned Operator SDK
+v1.42.0 rejects these resource kinds in `registry+v1` bundles, so this admin step
+is required for OLM installations. Apply the version-matched directory again
+when upgrading the operator's admission rules.
+
+The policy rejects starting storage migration without a successful, current
+plan. See [Storage planning admission](../dev/api.md#storage-planning-admission).
+
+### Verify storage planning admission enforcement
+
+The API server activates the binding asynchronously. Create a disposable
+storage-enabled migration in `Planning` in `default`. The operator only
+reconciles `openshift-vcf-migration/cluster`, so this probe has no plan and
+requires no real vCenter or credentials.
+
+```bash
+probe=$(oc create -n default -f - -o name <<'EOF'
+apiVersion: migration.openshift.io/v1alpha1
+kind: VmwareCloudFoundationMigration
+metadata:
+  generateName: storage-admission-probe-
+spec:
+  state: Planning
+  migrateStorage: true
+  targetVCenterCredentialsSecret:
+    name: unused-probe-credentials
+  failureDomains:
+    - name: probe
+      region: probe-region
+      zone: probe-zone
+      server: vcenter.example.com
+      topology:
+        datacenter: ProbeDC
+        computeCluster: /ProbeDC/host/ProbeCluster
+        datastore: /ProbeDC/datastore/ProbeDatastore
+        networks: ["VM Network"]
+        resourcePool: /ProbeDC/host/ProbeCluster/Resources
+        template: /ProbeDC/vm/probe-template
+EOF
+)
+oc patch -n default "$probe" --type merge --dry-run=server \
+  -p '{"spec":{"state":"Running"}}'
+```
+
+The dry-run must return `Forbidden` and name the
+`storage-planning.migration.openshift.io` policy. If the patch succeeds,
+retry it with `--dry-run=server` after the binding has had time to activate.
+If another error occurs or the policy still does not deny the request,
+resolve that before creating a real migration.
+
+Delete the probe after verification:
+
+```bash
+oc delete -n default "$probe"
 ```
 
 ## Create the Target vCenter Secret
@@ -186,4 +257,11 @@ Remove the operator from OperatorHub or delete the `Subscription` and `ClusterSe
 ```bash
 oc delete subscription vcf-migration-operator -n openshift-vcf-migration
 oc delete csv -n openshift-vcf-migration -l operators.coreos.com/vcf-migration-operator.openshift-vcf-migration=
+```
+
+After uninstalling the operator, remove the cluster-scoped admission resources
+that were installed separately. Use the same checkout used to install them:
+
+```bash
+oc delete -k config/admission
 ```

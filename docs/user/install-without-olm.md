@@ -5,6 +5,8 @@
 - OpenShift cluster running on VMware vSphere
 - Access to both source and target vCenter instances
 - Cluster admin privileges
+- Kubernetes 1.30+ with the `admissionregistration.k8s.io/v1`
+  ValidatingAdmissionPolicy API available
 - `oc` CLI authenticated to the cluster
 - vSphere CSI storage removed from the cluster (required by preflight; see [Preflight: vSphere CSI storage](#preflight-vsphere-csi-storage) below)
 
@@ -26,7 +28,11 @@ make build-installer IMG=<registry>/vcf-migration-operator:latest
 oc apply -f dist/install.yaml
 ```
 
-This creates the `openshift-vcf-migration` namespace, CRDs, RBAC, and the operator deployment.
+This creates the `openshift-vcf-migration` namespace, CRDs, RBAC, the storage
+planning admission policy and binding, and the operator deployment.
+`make deploy` also installs the policy; `make install` installs only CRDs.
+Before creating a migration, [verify that the storage planning admission
+policy is enforcing requests](install-with-olm.md#verify-storage-planning-admission-enforcement).
 
 ## Create the Target vCenter Secret
 

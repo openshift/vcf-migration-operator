@@ -39,6 +39,13 @@ spec:
           cluster from its current VMware vCenter environment to a destination vCenter.
           The operator reconciles only the singleton named "cluster" in the
           "openshift-vcf-migration" namespace.
+
+          Once status.startTime is set, the migration configuration in spec is frozen.
+          State can change to Running or Paused, and nodeMigration.recoveryRequest
+          remains editable. An existing failureDomainMappings list can be repaired to
+          match the effective pairs recorded in status. Reordering entries is not a
+          change; optional configuration fields cannot be added or removed.
+          Metadata, finalizer, deletion, and status updates are not restricted.
         properties:
           apiVersion:
             description: |-
@@ -67,6 +74,9 @@ spec:
                   When used, must contain between 1 and 64 items.
                   Each source and each destination must be unique; duplicate sources are also
                   rejected by the list's map semantics.
+                  After the migration starts, an existing list can be repaired to match
+                  the effective pairs recorded in status. Otherwise it cannot change;
+                  reordering the same entries is not a change.
                 items:
                   description: FailureDomainMapping maps one source failure domain
                     to one destination failure domain.
@@ -328,7 +338,8 @@ spec:
                   with compute nodes. When false, vSphere CSI persistent volumes block the
                   migration during preflight.
                   When omitted, defaults to false.
-                  It cannot be enabled once status.startTime is set.
+                  It can be enabled or disabled only before status.startTime is set and
+                  while both the old and new states are Pending or Planning.
                 type: boolean
               nodeMigration:
                 description: |-
@@ -388,7 +399,8 @@ spec:
                       recoveryRequest asks the operator to recheck one blocked action. When omitted,
                       no recovery recheck is requested. It is an action-bound request, not evidence
                       that the action is inactive or authority to replay it. Runtime validation and
-                      authorization are not performed by schema.
+                      authorization are not performed by schema. Unlike the rest of the migration
+                      configuration, it can be added, changed, or removed after the migration starts.
                     properties:
                       actionID:
                         description: actionID identifies the specific blocked action
@@ -486,6 +498,9 @@ spec:
                   state controls the workflow: Pending, Planning, Running, Paused.
                   Planning runs non-disruptive checks; Running proceeds when the plan has no blockers.
                   When omitted, defaults to Pending.
+                  When migrateStorage is true, the migration must be created in Pending or
+                  Planning. Once status.startTime is set, state can only change to Running
+                  or Paused.
                 enum:
                 - Pending
                 - Planning
@@ -495,7 +510,8 @@ spec:
               storage:
                 description: |-
                   storage configures CNS volume data migration. It can only be set when
-                  migrateStorage is true.
+                  migrateStorage is true. Updates can change storage only before startTime
+                  is set and when both the old and new states are Pending or Planning.
                 properties:
                   dataMigrationStrategy:
                     default: Auto
@@ -664,6 +680,7 @@ spec:
                   holds the single inferred pair. Until the migration starts, each preflight
                   run replaces it with the mapping resolved for the current spec. Once the
                   migration has started the controller treats this field as write-once.
+                  At most 64 pairs can be recorded, matching the spec's limit.
                 items:
                   description: FailureDomainMapping maps one source failure domain
                     to one destination failure domain.
@@ -690,6 +707,7 @@ spec:
                   - destination
                   - source
                   type: object
+                maxItems: 64
                 type: array
                 x-kubernetes-list-type: atomic
               lastUpdateTime:
@@ -2045,9 +2063,48 @@ spec:
           rule: has(self.spec.failureDomainMappings) || size(self.spec.failureDomains)
             == 1 || (has(self.status) && has(self.status.failureDomainMappings) &&
             size(self.status.failureDomainMappings) > 0)
-        - message: migrateStorage cannot be enabled after the migration has started
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.startTime) || !has(self.spec.migrateStorage)
-            || !self.spec.migrateStorage || (has(oldSelf.spec.migrateStorage) && oldSelf.spec.migrateStorage)'
+        - fieldPath: .spec.state
+          message: a migration with migrateStorage enabled must be created in Pending
+            or Planning
+          optionalOldSelf: true
+          rule: oldSelf.hasValue() || !has(self.spec.migrateStorage) || !self.spec.migrateStorage
+            || self.spec.state in ['Pending', 'Planning']
+        - fieldPath: .spec.migrateStorage
+          message: migrateStorage can only be changed before the migration starts
+            and while both the old and new states are Pending or Planning
+          rule: (has(self.spec.migrateStorage) && self.spec.migrateStorage) == (has(oldSelf.spec.migrateStorage)
+            && oldSelf.spec.migrateStorage) || ((!has(oldSelf.status) || !has(oldSelf.status.startTime))
+            && oldSelf.spec.state in ['Pending', 'Planning'] && self.spec.state in
+            ['Pending', 'Planning'])
+        - fieldPath: .spec.storage
+          message: storage can only be changed before migration starts and while both
+            the old and new states are Pending or Planning
+          rule: ((!has(oldSelf.status) || !has(oldSelf.status.startTime)) && oldSelf.spec.state
+            in ['Pending', 'Planning'] && self.spec.state in ['Pending', 'Planning'])
+            || (has(self.spec.storage) == has(oldSelf.spec.storage) && (!has(self.spec.storage)
+            || self.spec.storage == oldSelf.spec.storage))
+        - fieldPath: .spec.state
+          message: after the migration starts, state can only change to Running or
+            Paused
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startTime) || self.spec.state
+            == oldSelf.spec.state || self.spec.state in [''Running'', ''Paused'']'
+        - fieldPath: .spec.failureDomainMappings
+          message: failureDomainMappings cannot be changed after the migration starts
+            except to restore the recorded status mapping
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startTime) || (has(self.spec.failureDomainMappings)
+            == has(oldSelf.spec.failureDomainMappings) && (!has(self.spec.failureDomainMappings)
+            || self.spec.failureDomainMappings == oldSelf.spec.failureDomainMappings
+            || (size(oldSelf.spec.failureDomainMappings) > 0 && has(oldSelf.status.failureDomainMappings)
+            && size(self.spec.failureDomainMappings) == size(oldSelf.status.failureDomainMappings)
+            && self.spec.failureDomainMappings.all(pair, oldSelf.status.failureDomainMappings.exists(recorded,
+            pair.source == recorded.source && pair.destination == recorded.destination)))))'
+        - message: migration configuration cannot be changed after the migration starts
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startTime) || (self.spec.targetVCenterCredentialsSecret
+            == oldSelf.spec.targetVCenterCredentialsSecret && self.spec.failureDomains
+            == oldSelf.spec.failureDomains && has(self.spec.nodeMigration) == has(oldSelf.spec.nodeMigration)
+            && (!has(self.spec.nodeMigration) || (self.spec.nodeMigration.workers
+            == oldSelf.spec.nodeMigration.workers && self.spec.nodeMigration.controlPlane
+            == oldSelf.spec.nodeMigration.controlPlane)))'
     served: true
     storage: true
     subresources:
