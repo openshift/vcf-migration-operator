@@ -29,14 +29,16 @@ func TestGetOrCreateRotation(t *testing.T) {
 				t.Fatal("GetOrCreate reused incompatible session")
 			}
 			// The original authenticated session remains usable by in-flight callers.
-			if _, err := first.Client.SessionManager.UserSession(ctx); err != nil {
+			if current, err := first.Client.SessionManager.UserSession(ctx); err != nil || current == nil {
 				t.Fatalf("UserSession: %v", err)
 			}
 		})
 	}
 	ClearSessions(ctx)
-	sessionMu.Lock()
-	defer sessionMu.Unlock()
+	if err := lockSessionCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { <-sessionGate }()
 	if len(sessionCache) != 0 {
 		t.Fatal("ClearSessions retained sessions")
 	}
