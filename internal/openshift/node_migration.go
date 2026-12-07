@@ -50,11 +50,11 @@ func (n *NodeMigrationManager) Cordon(ctx context.Context, name string, uid type
 	if err != nil {
 		return err
 	}
-	if node.Spec.Unschedulable {
-		return nil
-	}
 	if existing := node.Annotations[nodeCordonOwnerAnnotation]; existing != "" && existing != owner {
 		return fmt.Errorf("cordoning migration Node %q: another execution owns scheduling", name)
+	}
+	if node.Spec.Unschedulable {
+		return nil
 	}
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
@@ -73,12 +73,33 @@ func (n *NodeMigrationManager) Cordon(ctx context.Context, name string, uid type
 // RestoreScheduling removes only this execution's cordon. originallySchedulable
 // must come from the frozen plan; pre-existing cordons are never restored.
 func (n *NodeMigrationManager) RestoreScheduling(ctx context.Context, name string, uid types.UID, owner string, originallySchedulable bool) error {
+	return n.restoreScheduling(ctx, name, uid, owner, originallySchedulable, false)
+}
+
+// RestoreReadyScheduling requires current Ready evidence before restoring an
+// owned cordon, including when scheduling was already restored on a prior pass.
+func (n *NodeMigrationManager) RestoreReadyScheduling(ctx context.Context, name string, uid types.UID, owner string, originallySchedulable bool) error {
+	return n.restoreScheduling(ctx, name, uid, owner, originallySchedulable, true)
+}
+
+func (n *NodeMigrationManager) restoreScheduling(ctx context.Context, name string, uid types.UID, owner string, originallySchedulable, requireReady bool) error {
 	if owner == "" {
 		return fmt.Errorf("restoring Node scheduling: execution ownership is required")
 	}
 	node, err := n.node(ctx, name, uid)
 	if err != nil {
 		return err
+	}
+	if requireReady {
+		ready := false
+		for _, c := range node.Status.Conditions {
+			if c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue {
+				ready = true
+			}
+		}
+		if !ready {
+			return fmt.Errorf("restoring Node %q scheduling: Node is not Ready", name)
+		}
 	}
 	if !originallySchedulable || node.Annotations[nodeCordonOwnerAnnotation] != owner {
 		return nil
@@ -127,8 +148,12 @@ func (n *NodeMigrationManager) Drain(ctx context.Context, name string, uid types
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		if _, err := n.node(ctx, name, uid); err != nil {
+		current, err := n.node(ctx, name, uid)
+		if err != nil {
 			return false, err
+		}
+		if !current.Spec.Unschedulable {
+			return false, fmt.Errorf("draining Node %q: cordon was removed", name)
 		}
 		if err := execution.Check(ctx); err != nil {
 			return false, err
@@ -148,7 +173,20 @@ func (n *NodeMigrationManager) Drain(ctx context.Context, name string, uid types
 			return false, fmt.Errorf("evicting pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 	}
-	return !pending, nil
+	if pending {
+		return false, nil
+	}
+	current, err := n.node(ctx, name, uid)
+	if err != nil {
+		return false, err
+	}
+	if !current.Spec.Unschedulable {
+		return false, fmt.Errorf("draining Node %q: cordon was removed", name)
+	}
+	if err := execution.Check(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func migrationDrainDisposition(pod *corev1.Pod) (bool, error) {
