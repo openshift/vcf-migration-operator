@@ -198,11 +198,14 @@ func exactPlacementPath(configured, resolved, prefix string) bool {
 	return configured == resolved && strings.HasPrefix(resolved, prefix) && !strings.ContainsAny(configured, "*?[]")
 }
 
-func relocationSpec(ctx context.Context, source, target *Session, p Params, vm *object.VirtualMachine, placement VMotionPlacement) (types.VirtualMachineRelocateSpec, error) {
+func relocationSpec(ctx context.Context, source, target *Session, p Params, vm *object.VirtualMachine, biosUUID string, placement VMotionPlacement) (types.VirtualMachineRelocateSpec, error) {
 	var spec types.VirtualMachineRelocateSpec
 	var configuration mo.VirtualMachine
 	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "config.keyId", "parent"}, &configuration); err != nil || configuration.Config == nil {
 		return spec, fmt.Errorf("building relocation specification: encryption evidence unavailable")
+	}
+	if !strings.EqualFold(configuration.Config.Uuid, biosUUID) || biosUUID == "" {
+		return spec, fmt.Errorf("building relocation specification: BIOS UUID changed")
 	}
 	if configuration.Config.KeyId != nil {
 		return spec, fmt.Errorf("building relocation specification: encrypted VM relocation is not qualified")
@@ -345,7 +348,7 @@ func (b *vmotionBackend) relocation(ctx context.Context, vc, dc, uuid string, pl
 	if err != nil {
 		return nil, nil, spec, err
 	}
-	spec, err = relocationSpec(ctx, s, target, p, vm, placement)
+	spec, err = relocationSpec(ctx, s, target, p, vm, uuid, placement)
 	return s, vm, spec, err
 }
 

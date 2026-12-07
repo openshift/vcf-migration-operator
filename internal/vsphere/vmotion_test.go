@@ -174,13 +174,17 @@ func TestVMotionOwnerScopedTaskObservation(t *testing.T) {
 		s := newTestSession(ctx, t, client)
 		p := Params{Server: client.URL().Host, Datacenter: s.Datacenter, Username: t.Name()}
 		key := cacheKey(p)
-		sessionMu.Lock()
+		if err := lockSessionCache(ctx); err != nil {
+			t.Fatal(err)
+		}
 		sessionCache[key] = s
-		sessionMu.Unlock()
+		<-sessionGate
 		defer func() {
-			sessionMu.Lock()
+			if err := lockSessionCache(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			delete(sessionCache, key)
-			sessionMu.Unlock()
+			<-sessionGate
 		}()
 		var requestedOwner, requestedDC string
 		backend := NewVMotionBackend(func(_ context.Context, vc, dc string) (Params, error) {
@@ -239,7 +243,14 @@ func TestVMotionFrozenRelocationSpecification(t *testing.T) {
 		}
 		placement := VMotionPlacement{VCenter: "vc", Datacenter: s.Datacenter,
 			ResourcePool: pools[0].InventoryPath, Datastore: datastores[0].InventoryPath, Network: networkPath}
-		spec, err := relocationSpec(ctx, s, s, Params{}, vms[0], placement)
+		biosUUID := vms[0].UUID(ctx)
+		if biosUUID == "" {
+			t.Fatal("UUID: missing identity")
+		}
+		if _, err := relocationSpec(ctx, s, s, Params{}, vms[0], "changed-bios-uuid", placement); err == nil {
+			t.Fatal("relocationSpec: accepted changed UUID")
+		}
+		spec, err := relocationSpec(ctx, s, s, Params{}, vms[0], biosUUID, placement)
 		if err != nil {
 			t.Fatalf("relocationSpec: %v", err)
 		}
@@ -250,7 +261,7 @@ func TestVMotionFrozenRelocationSpecification(t *testing.T) {
 		for _, path := range []string{"/OtherDC/host/Resources", datastores[0].InventoryPath, "*"} {
 			invalid := placement
 			invalid.ResourcePool = path
-			if _, err := relocationSpec(ctx, s, s, Params{}, vms[0], invalid); err == nil {
+			if _, err := relocationSpec(ctx, s, s, Params{}, vms[0], biosUUID, invalid); err == nil {
 				t.Fatalf("relocationSpec: accepted invalid pool %q", path)
 			}
 		}
