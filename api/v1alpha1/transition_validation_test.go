@@ -49,6 +49,13 @@ func testRecoveryRequest() *NodeMigrationRecoveryRequest {
 	return &NodeMigrationRecoveryRequest{RequestID: testRequestID, ExecutionID: testExecutionID, ActionID: testActionID}
 }
 
+func useVMotion(m *VmwareCloudFoundationMigration) {
+	m.Spec.MigrateStorage = false
+	m.Spec.Storage = nil
+	vmotion := RoleMigrationSpec{Type: NodeMigrationTypeVMotion, VMotion: &VMotionSpec{Mode: VMotionModeCold}}
+	m.Spec.NodeMigration = &NodeMigrationSpec{Workers: vmotion, ControlPlane: *vmotion.DeepCopy()}
+}
+
 // postStartSpecChanges records the post-start mutability decision for every
 // field that the CRD rules enumerate. Structs compared as a whole, such as
 // failureDomains or storage, freeze new subfields automatically. A new field
@@ -99,28 +106,30 @@ var postStartSpecChanges = []postStartSpecChange{
 			}
 		}},
 	{field: "nodeMigration.workers", name: "changing the worker engine settings", rejectedWith: configurationMessage,
-		prepare: func(m *VmwareCloudFoundationMigration) {
-			m.Spec.NodeMigration = &NodeMigrationSpec{
-				Workers:      RoleMigrationSpec{Type: NodeMigrationTypeRecreate},
-				ControlPlane: RoleMigrationSpec{Type: NodeMigrationTypeRecreate},
-			}
-		},
 		mutate: func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.Workers.MaxUnavailable = 2 }},
-	{field: "nodeMigration.controlPlane", name: "changing the control-plane mode", rejectedWith: configurationMessage, mutate: func(m *VmwareCloudFoundationMigration) {
-		m.Spec.NodeMigration.ControlPlane.VMotion.Mode = VMotionModeHot
-	}},
-	{field: "nodeMigration.recoveryRequest", name: "adding a recovery request", mutate: func(m *VmwareCloudFoundationMigration) {
-		m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest()
-	}},
+	{field: "nodeMigration.controlPlane", name: "changing the control-plane mode", rejectedWith: configurationMessage,
+		prepare: useVMotion,
+		mutate: func(m *VmwareCloudFoundationMigration) {
+			m.Spec.NodeMigration.ControlPlane.VMotion.Mode = VMotionModeHot
+		}},
+	{field: "nodeMigration.recoveryRequest", name: "adding a recovery request",
+		prepare: useVMotion,
+		mutate:  func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest() }},
 	{field: "nodeMigration.recoveryRequest", name: "changing a recovery request",
-		prepare: func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest() },
+		prepare: func(m *VmwareCloudFoundationMigration) {
+			useVMotion(m)
+			m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest()
+		},
 		mutate: func(m *VmwareCloudFoundationMigration) {
 			m.Spec.NodeMigration.RecoveryRequest.ActionID = "44444444-4444-4444-8444-444444444444"
 			m.Spec.NodeMigration.RecoveryRequest.Reason = "Administrator inspected the VM"
 		}},
 	{field: "nodeMigration.recoveryRequest", name: "removing a recovery request",
-		prepare: func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest() },
-		mutate:  func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.RecoveryRequest = nil }},
+		prepare: func(m *VmwareCloudFoundationMigration) {
+			useVMotion(m)
+			m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest()
+		},
+		mutate: func(m *VmwareCloudFoundationMigration) { m.Spec.NodeMigration.RecoveryRequest = nil }},
 	{field: "storage", name: "changing the strategy", rejectedWith: storageMessage, mutate: func(m *VmwareCloudFoundationMigration) {
 		m.Spec.Storage.DataMigrationStrategy = VolumeDataMigrationStrategyRsync
 	}},
@@ -206,8 +215,8 @@ var _ = Describe("Migration transition validation", func() {
 		m := newMigration()
 		m.Spec.FailureDomainMappings = []FailureDomainMapping{{Source: "source-fd-1", Destination: "target-fd-1"}}
 		m.Spec.Storage = &StorageMigrationSpec{DataMigrationStrategy: VolumeDataMigrationStrategyAuto}
-		vmotion := RoleMigrationSpec{Type: NodeMigrationTypeVMotion, VMotion: &VMotionSpec{Mode: VMotionModeCold}}
-		m.Spec.NodeMigration = &NodeMigrationSpec{Workers: vmotion, ControlPlane: *vmotion.DeepCopy()}
+		recreate := RoleMigrationSpec{Type: NodeMigrationTypeRecreate}
+		m.Spec.NodeMigration = &NodeMigrationSpec{Workers: recreate, ControlPlane: recreate}
 		return m
 	}
 
@@ -365,6 +374,7 @@ var _ = Describe("Migration transition validation", func() {
 
 		It("allows recovery requests before start", func() {
 			m := newConfiguredMigration()
+			useVMotion(m)
 			createInState(m, MigrationStatePlanning)
 			m.Spec.NodeMigration.RecoveryRequest = testRecoveryRequest()
 			Expect(k8sClient.Update(ctx, m)).To(Succeed())

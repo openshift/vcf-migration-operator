@@ -337,6 +337,7 @@ spec:
                   migrateStorage indicates whether vSphere CSI volumes are migrated along
                   with compute nodes. When false, vSphere CSI persistent volumes block the
                   migration during preflight.
+                  It cannot be enabled with VMotion node migration.
                   When omitted, defaults to false.
                   It can be enabled or disabled only before status.startTime is set and
                   while both the old and new states are Pending or Planning.
@@ -583,6 +584,11 @@ spec:
                 m.destination in self.failureDomains.map(fd, fd.name))'
             - message: storage can only be set when migrateStorage is true
               rule: '!has(self.storage) || (has(self.migrateStorage) && self.migrateStorage)'
+            - message: migrateStorage cannot be true when VMotion is selected for
+                node migration
+              rule: '!has(self.migrateStorage) || !self.migrateStorage || !has(self.nodeMigration)
+                || (self.nodeMigration.workers.type != ''VMotion'' && self.nodeMigration.controlPlane.type
+                != ''VMotion'')'
           status:
             description: status defines the observed state of VmwareCloudFoundationMigration.
             properties:

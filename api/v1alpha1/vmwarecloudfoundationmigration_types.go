@@ -142,6 +142,7 @@ type FailureDomainMapping struct {
 // VmwareCloudFoundationMigrationSpec defines the desired state of VmwareCloudFoundationMigration.
 // +kubebuilder:validation:XValidation:rule="!has(self.failureDomainMappings) || self.failureDomainMappings.all(m, m.destination in self.failureDomains.map(fd, fd.name))",message="every failureDomainMappings.destination must match a failureDomains[].name"
 // +kubebuilder:validation:XValidation:rule="!has(self.storage) || (has(self.migrateStorage) && self.migrateStorage)",message="storage can only be set when migrateStorage is true"
+// +kubebuilder:validation:XValidation:rule="!has(self.migrateStorage) || !self.migrateStorage || !has(self.nodeMigration) || (self.nodeMigration.workers.type != 'VMotion' && self.nodeMigration.controlPlane.type != 'VMotion')",message="migrateStorage cannot be true when VMotion is selected for node migration"
 type VmwareCloudFoundationMigrationSpec struct {
 	// state controls the workflow: Pending, Planning, Running, Paused.
 	// Planning runs non-disruptive checks; Running proceeds when the plan has no blockers.
@@ -157,6 +158,7 @@ type VmwareCloudFoundationMigrationSpec struct {
 	// migrateStorage indicates whether vSphere CSI volumes are migrated along
 	// with compute nodes. When false, vSphere CSI persistent volumes block the
 	// migration during preflight.
+	// It cannot be enabled with VMotion node migration.
 	// When omitted, defaults to false.
 	// It can be enabled or disabled only before status.startTime is set and
 	// while both the old and new states are Pending or Planning.
