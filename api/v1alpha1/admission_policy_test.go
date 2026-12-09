@@ -76,12 +76,26 @@ var _ = Describe("Storage planning admission policy", Ordered, func() {
 	BeforeAll(func() {
 		probe = newMigration()
 		Expect(k8sClient.Create(ctx, probe)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, probe))).To(Succeed(), "deleting the admission probe")
+		})
 		Expect(startProbe()).To(Succeed())
 
 		readManifest(filepath.Join("..", "..", "assets", "admission", "storage-planning-policy.yaml"), &policy)
 		readManifest(filepath.Join("..", "..", "assets", "admission", "storage-planning-binding.yaml"), &binding)
 		Expect(k8sClient.Create(ctx, &policy)).To(Succeed())
+		// Cleanup runs in reverse order. Wait for admission to stop enforcing
+		// the policy after deleting it and its binding, while the probe still exists.
+		DeferCleanup(func() {
+			Eventually(startProbe, 15*time.Second, 100*time.Millisecond).Should(Succeed(), "waiting for admission policy removal")
+		})
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &policy))).To(Succeed(), "deleting the admission policy")
+		})
 		Expect(k8sClient.Create(ctx, &binding)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &binding))).To(Succeed(), "deleting the admission policy binding")
+		})
 
 		// Admission configuration is observed asynchronously. Wait for actual
 		// enforcement rather than assuming that a successful create activated it.
@@ -90,14 +104,6 @@ var _ = Describe("Storage planning admission policy", Ordered, func() {
 		}, 15*time.Second, 100*time.Millisecond).Should(BeTrue())
 		// envtest has no kube-controller-manager to populate policy type-checking
 		// status. The accepted and denied requests below exercise CEL evaluation.
-	})
-
-	AfterAll(func() {
-		Expect(k8sClient.Delete(ctx, &binding)).To(Succeed())
-		Expect(k8sClient.Delete(ctx, &policy)).To(Succeed())
-		// Other API tests intentionally exercise resources without this policy.
-		Eventually(startProbe, 15*time.Second, 100*time.Millisecond).Should(Succeed())
-		Expect(k8sClient.Delete(ctx, probe)).To(Succeed())
 	})
 
 	BeforeEach(func() {

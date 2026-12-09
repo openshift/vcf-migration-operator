@@ -44,7 +44,8 @@ func NewReconciler(c client.Client, reader client.Reader, objects []*unstructure
 	return &Reconciler{client: c, reader: reader, objects: copies}
 }
 
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=create;list;watch
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=storage-planning.migration.openshift.io,verbs=get;update
 
 // Reconcile applies all assets in dependency order and periodically verifies
 // them even if a watch event was missed. Errors use the controller's retry queue.

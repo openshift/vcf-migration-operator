@@ -43,10 +43,18 @@ rules:
   - validatingadmissionpolicybindings
   verbs:
   - create
-  - get
   - list
-  - update
   - watch
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - storage-planning.migration.openshift.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - get
+  - update
 - apiGroups:
   - apps
   resources:
