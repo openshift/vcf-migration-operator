@@ -77,11 +77,11 @@ spec:
 
     ## Before you begin
 
-    The CSV does not install the storage planning admission policy and binding.
-    Before creating a migration, follow the
-    [admission installation and verification steps](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/install-with-olm.md#install-storage-planning-admission-validation)
-    using `config/admission` from the same release or source revision as this
-    bundle. Remove those resources separately when uninstalling.
+    The running operator automatically installs and maintains the storage planning
+    admission policy and binding from embedded assets. Before creating a migration,
+    follow the
+    [admission verification steps](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/install-with-olm.md#verify-storage-planning-admission-enforcement).
+    Remove those resources separately after uninstalling the operator.
 
     The current release requires vSphere CSI storage to be removed before
     preflight validation. Review the [migration spec examples](https://github.com/openshift/vcf-migration-operator/blob/main/docs/user/spec-examples.md)

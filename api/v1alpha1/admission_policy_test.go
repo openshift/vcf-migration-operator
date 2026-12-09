@@ -78,8 +78,8 @@ var _ = Describe("Storage planning admission policy", Ordered, func() {
 		Expect(k8sClient.Create(ctx, probe)).To(Succeed())
 		Expect(startProbe()).To(Succeed())
 
-		readManifest(filepath.Join("..", "..", "config", "admission", "storage-planning-policy.yaml"), &policy)
-		readManifest(filepath.Join("..", "..", "config", "admission", "storage-planning-binding.yaml"), &binding)
+		readManifest(filepath.Join("..", "..", "assets", "admission", "storage-planning-policy.yaml"), &policy)
+		readManifest(filepath.Join("..", "..", "assets", "admission", "storage-planning-binding.yaml"), &binding)
 		Expect(k8sClient.Create(ctx, &policy)).To(Succeed())
 		Expect(k8sClient.Create(ctx, &binding)).To(Succeed())
 

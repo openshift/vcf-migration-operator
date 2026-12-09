@@ -18,6 +18,7 @@ COPY vendor/ vendor/
 COPY cmd/ cmd/
 COPY api/ api/
 COPY internal/ internal/
+COPY assets/ assets/
 
 # Build
 # CGO_ENABLED=1 and -a are required for GOEXPERIMENT=strictfipsruntime: the toolchain must

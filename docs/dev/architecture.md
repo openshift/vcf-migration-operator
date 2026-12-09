@@ -1,5 +1,26 @@
 # Architecture
 
+## Static installation assets
+
+The operator embeds static manifests from `assets/`. At startup, `cmd/main.go`
+registers a separate controller from `internal/controller/staticassets`, which
+does not depend on a migration CR. It creates missing resources, restores their
+configuration on watch events, and reconciles again every 3 minutes. API errors
+are retried through the controller work queue. Existing metadata and status are
+preserved; resource configuration is owned by the operator.
+
+The initial assets are the storage planning admission policy and binding in
+`assets/admission/`. `assets.Objects()` lists them in dependency order and excludes
+Kustomize configuration. To add an asset, embed and register its manifest there,
+add the required RBAC markers, and regenerate the bundle. The controller watches
+each registered kind automatically. Assets with server-assigned configuration or
+immutable fields may need resource-specific handling before registration.
+
+The operator build embeds the manifests from `assets/` in the binary.
+`config/admission` references the same manifests for direct installation and
+uninstall cleanup. Pod readiness is independent of asset reconciliation. The
+install guides explain how to verify that the API server enforces the policy.
+
 ## Package Layout
 
 ```text

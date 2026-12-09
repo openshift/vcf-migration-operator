@@ -73,21 +73,27 @@ spec:
 
 ## Install storage planning admission validation
 
-After OLM installs the CRDs and before creating a migration, install the
-policy and its enforcing binding. Run this from the repository checkout for
-the exact release or source revision used to build the installed bundle:
+The operator automatically installs and maintains the storage planning policy
+and its enforcing binding when it starts, even before a migration exists.
+The manifests are embedded in the operator binary from `assets/admission/`;
+they are not installed by OLM. The operator repairs deleted or changed resources
+and updates their configuration when the operator is upgraded.
+
+The operator deployment can become ready before the policy and binding are
+installed. Before creating a migration, wait for both resources to appear and
+inspect them:
 
 ```bash
-oc apply -k config/admission
 oc get validatingadmissionpolicy storage-planning.migration.openshift.io -o yaml
 oc get validatingadmissionpolicybinding storage-planning.migration.openshift.io
 ```
 
 Check that the policy has no `status.typeChecking.expressionWarnings` and that
-the binding specifies `validationActions: [Deny]`. The pinned Operator SDK
-v1.42.0 rejects these resource kinds in `registry+v1` bundles, so this admin step
-is required for OLM installations. Apply the version-matched directory again
-when upgrading the operator's admission rules.
+the binding specifies `validationActions: [Deny]`. Use the enforcement probe
+below to confirm that the API server has activated the binding.
+If installation or repair fails, inspect the operator logs and its RBAC.
+The pinned Operator SDK v1.42.0 rejects these resource kinds in `registry+v1`
+bundles, which is why the operator maintains them itself.
 
 The policy rejects starting storage migration without a successful, current
 plan. See [Storage planning admission](../dev/api.md#storage-planning-admission).
@@ -260,7 +266,8 @@ oc delete csv -n openshift-vcf-migration -l operators.coreos.com/vcf-migration-o
 ```
 
 After uninstalling the operator, remove the cluster-scoped admission resources
-that were installed separately. Use the same checkout used to install them:
+that it maintained. OLM does not remove operator-created resources. Use a
+checkout matching the uninstalled release:
 
 ```bash
 oc delete -k config/admission

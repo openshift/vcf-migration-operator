@@ -18,7 +18,7 @@
 
 ### Storage planning admission
 
-The `config/admission` ValidatingAdmissionPolicy rejects initially setting
+The `assets/admission` ValidatingAdmissionPolicy rejects initially setting
 `Running` with `migrateStorage: true` unless:
 
 - The existing object is in `Planning`.
@@ -74,8 +74,13 @@ The CRD enforces these rules on every installation path, including OLM:
 An unstarted migration waiting in `Running` or `Paused` can return to
 `Planning` for configuration edits and a fresh plan.
 
-The source installer includes the policy and enforcing binding. OLM users must
-follow the [separate admission installation step](../user/install-with-olm.md#install-storage-planning-admission-validation).
+The operator embeds the policy and enforcing binding from `assets/admission`
+and reconciles them at startup and continuously, independently of migration CRs.
+OLM installs the operator and its permissions, not these unsupported resource
+kinds. The source installer also includes the same manifests through
+`config/admission`. For either installation path,
+[verify admission enforcement](../user/install-with-olm.md#verify-storage-planning-admission-enforcement)
+before creating a migration.
 The wider transition-hardening work is described in the
 [implementation plan](../plans/migration-validation-hardening.md).
 

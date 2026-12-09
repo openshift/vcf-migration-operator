@@ -31,6 +31,8 @@ oc apply -f dist/install.yaml
 This creates the `openshift-vcf-migration` namespace, CRDs, RBAC, the storage
 planning admission policy and binding, and the operator deployment.
 `make deploy` also installs the policy; `make install` installs only CRDs.
+The running operator maintains the policy and binding from embedded assets,
+repairing deletion and configuration drift.
 Before creating a migration, [verify that the storage planning admission
 policy is enforcing requests](install-with-olm.md#verify-storage-planning-admission-enforcement).
 
