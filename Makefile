@@ -372,3 +372,8 @@ catalog-build: opm ## Build a catalog image.
 .PHONY: catalog-push
 catalog-push: ## Push a catalog image.
 	$(MAKE) operator-push IMG=$(CATALOG_IMG)
+
+.PHONY: bundle-index-image
+bundle-index-image: ## Build and push the operator, bundle, and file-based catalog images (REGISTRY=... VERSION=...).
+	@MAKE_COMMAND="$(MAKE_COMMAND)" LOCALBIN="$(LOCALBIN)" OPM="$(OPM)" CHANNELS="$(CHANNELS)" DEFAULT_CHANNEL="$(DEFAULT_CHANNEL)" \
+		hack/create-bundle-index-image.sh "$(REGISTRY)" "$(VERSION)" $(CONTAINER_TOOL)

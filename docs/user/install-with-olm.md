@@ -11,20 +11,21 @@
 
 ## Install the Operator
 
-1. Build and push the operator and bundle images:
+1. Build and push the operator, bundle, and file-based catalog images. Log in
+   to a registry namespace where you can push all three images:
 
-```bash
-make operator-image operator-push IMG=<registry>/vcf-migration-operator:latest
-make bundle-build bundle-push BUNDLE_IMG=<registry>/vcf-migration-operator-bundle:v0.1.0
-```
+   ```bash
+   make bundle-index-image REGISTRY=quay.io/your-namespace VERSION=0.1.0
+   ```
 
-2. Build and push the catalog image:
+   `VERSION` is the bundle's semantic version, without a `v` prefix. The
+   command generates a bundle referencing the operator image in a temporary
+   directory, leaving the checkout unchanged. After publishing, it prints all
+   three image references and an `oc apply` command with the resources from
+   steps 2–4.
 
-```bash
-make catalog-build catalog-push CATALOG_IMG=<registry>/vcf-migration-operator-catalog:v0.1.0
-```
-
-3. Create the `CatalogSource` on the cluster:
+2. Create the `CatalogSource` on the cluster, using the catalog image from
+   your registry namespace:
 
 ```yaml
 apiVersion: operators.coreos.com/v1alpha1
@@ -34,11 +35,11 @@ metadata:
   namespace: openshift-marketplace
 spec:
   sourceType: grpc
-  image: <registry>/vcf-migration-operator-catalog:v0.1.0
+  image: quay.io/your-namespace/vcf-migration-operator-catalog:v0.1.0
   displayName: VCF Migration Operator
 ```
 
-4. Create the target namespace and an `OperatorGroup`:
+3. Create the target namespace and an `OperatorGroup`:
 
 ```yaml
 apiVersion: v1
@@ -56,7 +57,7 @@ spec: {}
 
 The operator's ClusterServiceVersion only supports the `AllNamespaces` install mode. An OperatorGroup scoped to `targetNamespaces` fails the CSV with `UnsupportedOperatorGroup`; use an empty `spec: {}` as shown above.
 
-5. Install from OperatorHub in the OpenShift console, or create a `Subscription`:
+4. Install from OperatorHub in the OpenShift console, or create a `Subscription`:
 
 ```yaml
 apiVersion: operators.coreos.com/v1alpha1
