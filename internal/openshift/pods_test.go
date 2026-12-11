@@ -201,8 +201,10 @@ func TestCheckVSpherePodsReady(t *testing.T) {
 		wantAllReady bool
 	}{
 		{
-			name: "all pods ready",
+			name: "all required pods ready without CSI",
 			pods: []*corev1.Pod{
+				newTestPod("ccmo", ccmOperatorNamespace, map[string]string{"name": "cluster-cloud-controller-manager-operator"}, true),
+				newTestPod("kcm", kcmPodsNamespace, map[string]string{"app": "kube-controller-manager"}, true),
 				newTestPod("ccm-1", "openshift-cloud-controller-manager",
 					map[string]string{"k8s-app": "vsphere-cloud-controller-manager"}, true),
 				newTestPod("mapi-1", "openshift-machine-api",
@@ -223,7 +225,7 @@ func TestCheckVSpherePodsReady(t *testing.T) {
 		{
 			name:         "no pods in any namespace",
 			pods:         nil,
-			wantAllReady: true,
+			wantAllReady: false,
 		},
 	}
 

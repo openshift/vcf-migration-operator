@@ -56,7 +56,7 @@ metadata:
     operatorframework.io/suggested-namespace: openshift-vcf-migration
     operators.openshift.io/valid-subscription: '["OpenShift Container Platform", "OpenShift
       Platform Plus"]'
-    operators.operatorframework.io/builder: operator-sdk-v1.42.0
+    operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/openshift/vcf-migration-operator
     support: Red Hat
@@ -157,12 +157,27 @@ spec:
           - ""
           resources:
           - nodes
+          verbs:
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - ""
+          resources:
           - persistentvolumeclaims
           - persistentvolumes
           verbs:
           - get
           - list
           - watch
+        - apiGroups:
+          - ""
+          resources:
+          - pods/eviction
+          verbs:
+          - create
         - apiGroups:
           - ""
           - events.k8s.io
@@ -194,7 +209,6 @@ spec:
           - apps
           resources:
           - daemonsets
-          - replicasets
           - statefulsets
           verbs:
           - get
@@ -207,6 +221,14 @@ spec:
           - list
           - patch
           - update
+          - watch
+        - apiGroups:
+          - apps
+          resources:
+          - replicasets
+          verbs:
+          - get
+          - list
           - watch
         - apiGroups:
           - autoscaling.openshift.io
@@ -342,6 +364,14 @@ spec:
           verbs:
           - get
         - apiGroups:
+          - policy
+          resources:
+          - poddisruptionbudgets
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
           - storage.k8s.io
           resources:
           - storageclasses
@@ -368,12 +398,16 @@ spec:
           control-plane: controller-manager
         name: vcf-migration-operator-controller-manager
         spec:
-          replicas: 1
+          replicas: 2
           selector:
             matchLabels:
               app.kubernetes.io/name: vcf-migration-operator
               control-plane: controller-manager
-          strategy: {}
+          strategy:
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+            type: RollingUpdate
           template:
             metadata:
               annotations:
@@ -382,6 +416,14 @@ spec:
                 app.kubernetes.io/name: vcf-migration-operator
                 control-plane: controller-manager
             spec:
+              affinity:
+                podAntiAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: vcf-migration-operator
+                        control-plane: controller-manager
+                    topologyKey: kubernetes.io/hostname
               containers:
               - args:
                 - --metrics-bind-address=:8443

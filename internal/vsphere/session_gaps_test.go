@@ -126,16 +126,15 @@ func TestCacheKey(t *testing.T) {
 	tests := []struct {
 		name string
 		p    Params
-		want string
 	}{
-		{name: "all fields", p: Params{Server: "h", Datacenter: "dc", Username: "u"}, want: "h#dc#u"},
-		{name: "empty fields", p: Params{}, want: "##"},
-		{name: "hash in value", p: Params{Server: "a#b", Datacenter: "dc", Username: "u"}, want: "a#b#dc#u"},
+		{name: "all fields", p: Params{Server: "h", Datacenter: "dc", Username: "u"}},
+		{name: "empty fields", p: Params{}},
+		{name: "hash in value", p: Params{Server: "a#b", Datacenter: "dc", Username: "u"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := cacheKey(tt.p); got != tt.want {
-				t.Fatalf("cacheKey(%+v) = %q, want %q", tt.p, got, tt.want)
+			if got := cacheKey(tt.p); len(got) != 64 || got != cacheKey(tt.p) {
+				t.Fatal("cacheKey must be a stable SHA-256 digest")
 			}
 		})
 	}

@@ -2,10 +2,10 @@ package vsphere
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
@@ -47,7 +47,7 @@ type Params struct {
 }
 
 var (
-	sessionMu    sync.Mutex
+	sessionGate  = make(chan struct{}, 1)
 	sessionCache = make(map[string]*Session)
 )
 
@@ -69,7 +69,7 @@ func SanitizeServer(server string) string {
 }
 
 func cacheKey(p Params) string {
-	return fmt.Sprintf("%s#%s#%s", p.Server, p.Datacenter, p.Username)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%t", p.Server, p.Datacenter, p.Username, p.Password, p.Insecure))))
 }
 
 // NewSession creates a new vSphere session by connecting to the vCenter server
@@ -142,18 +142,37 @@ func (s *Session) Close(ctx context.Context) {
 	}
 }
 
+func lockSessionCache(ctx context.Context) error {
+	select {
+	case sessionGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sessionGate
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // GetOrCreate returns an existing cached session for the given Params or creates
-// a new one. Sessions are cached by server, datacenter, and username.
+// a new one. Cache identity includes credentials and TLS policy. Superseded
+// sessions remain until ClearSessions so in-flight users are not logged out.
 func GetOrCreate(ctx context.Context, p Params) (*Session, error) {
 	key := cacheKey(p)
 
-	sessionMu.Lock()
-	defer sessionMu.Unlock()
+	if err := lockSessionCache(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-sessionGate }()
 
 	if s, ok := sessionCache[key]; ok {
 		return s, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s, err := NewSession(ctx, p)
 	if err != nil {
 		return nil, err
@@ -165,8 +184,11 @@ func GetOrCreate(ctx context.Context, p Params) (*Session, error) {
 
 // ClearSessions logs out and removes all cached sessions.
 func ClearSessions(ctx context.Context) {
-	sessionMu.Lock()
-	defer sessionMu.Unlock()
+	if err := lockSessionCache(ctx); err != nil {
+		klog.FromContext(ctx).V(2).Info("skipping session cleanup after cancellation")
+		return
+	}
+	defer func() { <-sessionGate }()
 
 	for key, s := range sessionCache {
 		s.Close(ctx)

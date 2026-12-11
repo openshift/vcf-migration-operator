@@ -84,6 +84,16 @@ type VmwareCloudFoundationMigrationReconciler struct {
 	// liveServer is the Infrastructure spelling used for credential lookup.
 	vmotionInventoryFunc func(ctx context.Context, sourceVC *configv1.VSpherePlatformVCenterSpec, liveServer string, sourceFailureDomains []configv1.VSpherePlatformFailureDomainSpec, biosUUIDs []string) (vsphere.VMotionInventory, error)
 
+	// VMotionBackend permits only observation here; action submission belongs to
+	// the later admitted workflow and is not enabled by providing this adapter.
+	VMotionBackend vsphere.VMotionReadOnlyBackend
+	// VMotionRecoveryCheck must verify claimant quiescence, outcome/inactivity, VM/Node identity,
+	// location/power, applicable health and live plan/inventory without mutations.
+	// It must honor its bounded context, including after internal waits.
+	// Uncertain evidence is a nonterminal observation; errors mean read failures.
+	// Nil blocks recovery until the qualified orchestration supplies these checks.
+	VMotionRecoveryCheck func(context.Context, *migrationv1alpha1.VmwareCloudFoundationMigration) (migrationv1alpha1.NodeMigrationObservationState, error)
+
 	// lastStallEventKey identifies the set of old worker machines described by the
 	// most recent OldWorkersStalled Warning event; lastStallEventTime is when that
 	// event was recorded. Together they debounce the event to at most one per
@@ -155,11 +165,14 @@ const oldWorkerStallEventPrefix = "Old worker deletion stalled: "
 // +kubebuilder:rbac:groups=migration.openshift.io,resources=vmwarecloudfoundationmigrations/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets;configmaps;pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=infrastructures;clusteroperators,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=clusterversions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=featuregates,verbs=get;list;watch
@@ -233,6 +246,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		return ctrl.Result{}, nil
 	}
 
+	// Observe existing VMotion claims before pause/spec/deletion gates. Explicit
+	// deletion handoff must remain possible even when vCenter is unavailable.
+	if stop, result, err := r.reconcileVMotionAction(ctx, migration); stop || err != nil {
+		return result, err
+	}
+
 	// Deletion stops new actions only: nothing is cancelled, powered off,
 	// deleted, or rolled back. The record is retained behind the finalizer
 	// until the migration is complete or an administrator allows deletion.
@@ -241,8 +260,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		adminAllowed := migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == "true"
-		if complete || adminAllowed {
+		adminAllowed := migration.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == allowDeletionAnnotationValue
+		if (complete && !hasUnresolvedVMotionAction(migration)) || adminAllowed {
 			// StorageWorkloadMigrations live in workload namespaces and cannot be
 			// owned by this namespaced object, so release them explicitly.
 			if err := r.StorageController.DeleteStaleStoragePlans(ctx, migration, nil /* plan */); err != nil {
@@ -258,10 +277,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) Reconcile(ctx context.Context
 		message := fmt.Sprintf("deletion is blocked until the migration completes or an administrator sets the annotation %s=\"true\"", migrationv1alpha1.AnnotationAllowDeletion)
 		if util.SetCondition(migration, migrationv1alpha1.ConditionAccepted, metav1.ConditionFalse, migrationv1alpha1.ReasonDeletionBlocked, message) {
 			log.Info("retaining deleted migration record while work is outstanding")
-			r.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonDeletionBlocked, migrationv1alpha1.ReasonDeletionBlocked, "%s", message)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(migration, nil, "Warning", migrationv1alpha1.ReasonDeletionBlocked, migrationv1alpha1.ReasonDeletionBlocked, "%s", message)
+			}
 			if err := r.updateStatus(ctx, migration, baseStatus); err != nil {
 				return ctrl.Result{}, err
 			}
+		}
+		if hasVMotionAction(migration) {
+			return ctrl.Result{RequeueAfter: vmotionObservationInterval}, nil
 		}
 		return ctrl.Result{}, nil
 	}
@@ -735,9 +759,17 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	checkpoint, err := readPreparationCheckpoint(migration)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	waitingForPods := false
-	if cond := apimeta.FindStatusCondition(migration.Status.Conditions, condType); cond != nil {
-		waitingForPods = configApplied && cond.Reason == reasonWaitingForVSpherePods
+	if configApplied && checkpoint.Revision != "" {
+		revision, err := r.preparationRevision(ctx, migration)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		waitingForPods = checkpoint.Revision == revision && hasMCOCheckpoint(checkpoint)
 	}
 
 	if !waitingForPods {
@@ -795,22 +827,20 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureMultiSiteConfigured(ctx
 		}
 		log.V(1).Info("cloud-provider-config updated")
 
-		// Restart MCO pods.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Restarting MCO pods")
-		if err := syncControllerConfig(ctx, r.KubeClient); err != nil {
-			return ctrl.Result{}, fmt.Errorf("syncing controller config (MCO restart): %w", err)
+		// Persist original pod identities before any reload side effect.
+		checkpoint, err = r.checkpointConsumerReload(ctx, migration)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
+	}
 
-		// Restart vSphere pods.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing, "Restarting vSphere pods")
-		podMgr := openshift.NewPodManager(r.KubeClient)
-		if err := podMgr.RestartVSpherePods(ctx); err != nil {
-			return ctrl.Result{}, fmt.Errorf("restarting vSphere pods: %w", err)
-		}
-
-		// Set message so next reconcile only runs readiness check.
-		util.SetCondition(migration, condType, metav1.ConditionFalse, reasonWaitingForVSpherePods, "Waiting for vSphere pods to become ready")
-		// Fall through to readiness check below (no return).
+	util.SetCondition(migration, condType, metav1.ConditionFalse, reasonWaitingForVSpherePods, "Waiting for snapshotted consumers to be replaced and ready")
+	reloaded, err := r.reloadCheckpointConsumers(ctx, checkpoint)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !reloaded {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
 	podMgr := openshift.NewPodManager(r.KubeClient)
@@ -1713,7 +1743,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateStatus(ctx context.Cont
 			latest.Status.FailureDomainMappings = resolved
 			hasChanges = true
 		}
-		if mergeInitialNodeMigrationPlan(migration, latest, baseStatus) {
+		if mergeNodeMigrationPlan(migration, latest, baseStatus) {
 			hasChanges = true
 		}
 		// Worker MachineSet names are append-only: merge this reconcile's
@@ -1751,15 +1781,53 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateStatus(ctx context.Cont
 	return nil
 }
 
-// mergeInitialNodeMigrationPlan publishes the first frozen VMotion plan only
-// when no concurrent reconcile has already committed one.
-func mergeInitialNodeMigrationPlan(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
-	if migration.Status.NodeMigration == nil || baseStatus.NodeMigration != nil || latest.Status.NodeMigration != nil ||
-		migration.Generation != latest.Generation || migration.UID != latest.UID {
+// mergeNodeMigrationPlan publishes the first frozen plan or fills validated legacy
+// datacenters without replacing concurrent execution progress.
+func mergeNodeMigrationPlan(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
+	if migration.Status.NodeMigration == nil || migration.Generation != latest.Generation || migration.UID != latest.UID {
 		return false
 	}
-	latest.Status.NodeMigration = migration.Status.NodeMigration.DeepCopy()
-	return true
+	if baseStatus.NodeMigration == nil {
+		if latest.Status.NodeMigration != nil {
+			return false
+		}
+		latest.Status.NodeMigration = migration.Status.NodeMigration.DeepCopy()
+		return true
+	}
+	if !isVMotionDatacenterBackfillSafe(migration, latest, baseStatus) {
+		return false
+	}
+	proposed, stored := migration.Status.NodeMigration, latest.Status.NodeMigration
+	changed := false
+	for _, pair := range [][2]*migrationv1alpha1.RoleMigrationStatus{{stored.Workers, proposed.Workers}, {stored.ControlPlane, proposed.ControlPlane}} {
+		if pair[0] == nil || pair[1] == nil {
+			continue
+		}
+		for i := range pair[0].Nodes {
+			node := &pair[0].Nodes[i]
+			if node.TargetDatacenter != "" {
+				continue
+			}
+			for _, candidate := range pair[1].Nodes {
+				if candidate.Name == node.Name && candidate.TargetDatacenter != "" {
+					node.TargetDatacenter = candidate.TargetDatacenter
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func isVMotionDatacenterBackfillSafe(migration, latest *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus) bool {
+	proposed, stored, baseline := migration.Status.NodeMigration, latest.Status.NodeMigration, baseStatus.NodeMigration
+	if proposed == nil || stored == nil || baseline == nil || proposed.FrozenPlan == nil {
+		return false
+	}
+	return proposed.Type == migrationv1alpha1.NodeMigrationTypeVMotion && proposed.PlanFingerprint != "" && stored.MigrationUID == latest.UID &&
+		proposed.ExecutionID == stored.ExecutionID && proposed.ExecutionID == baseline.ExecutionID &&
+		validateVMotionPlanStability(baseline, proposed) == nil && validateVMotionPlanStability(stored, proposed) == nil
 }
 
 // mergeStartTime validates the execution boundary before recording the first start time.

@@ -216,6 +216,7 @@ func TestFrozenNodeDrift(t *testing.T) {
 			n.OriginalSchedulingState = migrationv1alpha1.NodeMigrationSchedulingStateUnschedulable
 		}},
 		{name: "TargetFailureDomain", mutate: func(n *migrationv1alpha1.NodeMigrationProgress) { n.TargetFailureDomain = changed }},
+		{name: "TargetDatacenter", mutate: func(n *migrationv1alpha1.NodeMigrationProgress) { n.TargetDatacenter = changed }},
 		{name: "TargetResourcePool", mutate: func(n *migrationv1alpha1.NodeMigrationProgress) { n.TargetResourcePool = changed }},
 		{name: "TargetDatastore", mutate: func(n *migrationv1alpha1.NodeMigrationProgress) { n.TargetDatastore = changed }},
 		{name: "TargetNetwork", mutate: func(n *migrationv1alpha1.NodeMigrationProgress) { n.TargetNetwork = changed }},
@@ -340,13 +341,13 @@ func TestMergeInitialNodeMigrationPlanPreservesFirstWriter(t *testing.T) {
 		ExecutionID: "first-execution", MigrationUID: migration.UID,
 		FrozenPlan: &migrationv1alpha1.NodeMigrationFrozenPlan{SourceVCenter: cleanupTestSource},
 	}
-	if !mergeInitialNodeMigrationPlan(migration, latest, baseStatus) {
+	if !mergeNodeMigrationPlan(migration, latest, baseStatus) {
 		t.Fatal("first plan publication was rejected")
 	}
 	want := latest.Status.NodeMigration.DeepCopy()
 	migration.Status.NodeMigration.ExecutionID = "competing-execution"
 	migration.Status.NodeMigration.FrozenPlan.SourceVCenter = "other.example.com"
-	if mergeInitialNodeMigrationPlan(migration, latest, baseStatus) {
+	if mergeNodeMigrationPlan(migration, latest, baseStatus) {
 		t.Fatal("competing plan overwrote the first plan")
 	}
 	if !reflect.DeepEqual(latest.Status.NodeMigration, want) {
@@ -361,7 +362,7 @@ func TestMergeInitialNodeMigrationPlanPreservesFirstWriter(t *testing.T) {
 			} else {
 				stale.Generation++
 			}
-			if mergeInitialNodeMigrationPlan(migration, stale, baseStatus) || stale.Status.NodeMigration != nil {
+			if mergeNodeMigrationPlan(migration, stale, baseStatus) || stale.Status.NodeMigration != nil {
 				t.Fatal("stale reconcile published a plan")
 			}
 		})

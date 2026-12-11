@@ -304,6 +304,16 @@ func (r *VmwareCloudFoundationMigrationReconciler) freezeVMotionPlan(ctx context
 		if err := validateVMotionPlanStability(migration.Status.NodeMigration, candidate); err != nil {
 			return r.blockVMotionPlan(ctx, migration, baseStatus, err.Error())
 		}
+		for _, role := range []*migrationv1alpha1.RoleMigrationStatus{migration.Status.NodeMigration.Workers, migration.Status.NodeMigration.ControlPlane} {
+			if role == nil {
+				continue
+			}
+			for i := range role.Nodes {
+				if role.Nodes[i].TargetDatacenter == "" {
+					role.Nodes[i].TargetDatacenter = vmotionActionNode(candidate, role.Nodes[i].Name).TargetDatacenter
+				}
+			}
+		}
 		return r.progressVMotionPlan(ctx, migration, baseStatus, vmotionPlanSteadyStateRequeue)
 	}
 
@@ -633,7 +643,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 		progress := migrationv1alpha1.NodeMigrationProgress{
 			Name: identity.node.Name, State: migrationv1alpha1.NodeMigrationStatePending, RequestedMode: mode,
 			VMBIOSUUID: biosUUID, NodeUID: identity.node.UID, ProviderID: identity.node.Spec.ProviderID,
-			OriginalSchedulingState: schedulingState, TargetFailureDomain: destinationFD.Name,
+			OriginalSchedulingState: schedulingState, TargetFailureDomain: destinationFD.Name, TargetDatacenter: destinationFD.Topology.Datacenter,
 			TargetResourcePool: resourcePool, TargetDatastore: destinationFD.Topology.Datastore,
 			TargetNetwork: destinationFD.Topology.Networks[0], SourceInventoryPath: vm.InventoryPath,
 		}
@@ -793,6 +803,10 @@ func frozenNodeDrift(role string, existing, candidate *migrationv1alpha1.RoleMig
 			drifted = append(drifted, fmt.Sprintf("%s Node %q was added", role, name))
 			continue
 		}
+		previousDatacenter := previous.TargetDatacenter
+		if previousDatacenter == "" {
+			previousDatacenter = node.TargetDatacenter
+		}
 		for _, field := range vmotionFieldDrift([][3]string{
 			{"node UID", string(previous.NodeUID), string(node.NodeUID)},
 			{"providerID", previous.ProviderID, node.ProviderID},
@@ -800,6 +814,7 @@ func frozenNodeDrift(role string, existing, candidate *migrationv1alpha1.RoleMig
 			{"requested mode", string(previous.RequestedMode), string(node.RequestedMode)},
 			{"original scheduling state", string(previous.OriginalSchedulingState), string(node.OriginalSchedulingState)},
 			{"target failure domain", previous.TargetFailureDomain, node.TargetFailureDomain},
+			{"target datacenter", previousDatacenter, node.TargetDatacenter},
 			{"target resource pool", previous.TargetResourcePool, node.TargetResourcePool},
 			{"target datastore", previous.TargetDatastore, node.TargetDatastore},
 			{"target network", previous.TargetNetwork, node.TargetNetwork},
