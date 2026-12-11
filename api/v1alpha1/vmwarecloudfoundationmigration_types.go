@@ -142,10 +142,14 @@ type FailureDomainMapping struct {
 // VmwareCloudFoundationMigrationSpec defines the desired state of VmwareCloudFoundationMigration.
 // +kubebuilder:validation:XValidation:rule="!has(self.failureDomainMappings) || self.failureDomainMappings.all(m, m.destination in self.failureDomains.map(fd, fd.name))",message="every failureDomainMappings.destination must match a failureDomains[].name"
 // +kubebuilder:validation:XValidation:rule="!has(self.storage) || (has(self.migrateStorage) && self.migrateStorage)",message="storage can only be set when migrateStorage is true"
+// +kubebuilder:validation:XValidation:rule="!has(self.migrateStorage) || !self.migrateStorage || !has(self.nodeMigration) || (self.nodeMigration.workers.type != 'VMotion' && self.nodeMigration.controlPlane.type != 'VMotion')",message="migrateStorage cannot be true when VMotion is selected for node migration"
 type VmwareCloudFoundationMigrationSpec struct {
 	// state controls the workflow: Pending, Planning, Running, Paused.
 	// Planning runs non-disruptive checks; Running proceeds when the plan has no blockers.
 	// When omitted, defaults to Pending.
+	// When migrateStorage is true, the migration must be created in Pending or
+	// Planning. Once status.startTime is set, state can only change to Running
+	// or Paused.
 	// +optional
 	// +kubebuilder:validation:Enum=Pending;Planning;Running;Paused
 	// +kubebuilder:default=Pending
@@ -154,8 +158,10 @@ type VmwareCloudFoundationMigrationSpec struct {
 	// migrateStorage indicates whether vSphere CSI volumes are migrated along
 	// with compute nodes. When false, vSphere CSI persistent volumes block the
 	// migration during preflight.
+	// It cannot be enabled with VMotion node migration.
 	// When omitted, defaults to false.
-	// It cannot be enabled once status.startTime is set.
+	// It can be enabled or disabled only before status.startTime is set and
+	// while both the old and new states are Pending or Planning.
 	// +optional
 	// +kubebuilder:default=false
 	MigrateStorage bool `json:"migrateStorage,omitempty"`
@@ -182,6 +188,9 @@ type VmwareCloudFoundationMigrationSpec struct {
 	// When used, must contain between 1 and 64 items.
 	// Each source and each destination must be unique; duplicate sources are also
 	// rejected by the list's map semantics.
+	// After the migration starts, an existing list can be repaired to match
+	// the effective pairs recorded in status. Otherwise it cannot change;
+	// reordering the same entries is not a change.
 	// +optional
 	// +listType=map
 	// +listMapKey=source
@@ -197,7 +206,8 @@ type VmwareCloudFoundationMigrationSpec struct {
 	NodeMigration *NodeMigrationSpec `json:"nodeMigration,omitempty"`
 
 	// storage configures CNS volume data migration. It can only be set when
-	// migrateStorage is true.
+	// migrateStorage is true. Updates can change storage only before startTime
+	// is set and when both the old and new states are Pending or Planning.
 	// +optional
 	Storage *StorageMigrationSpec `json:"storage,omitempty"`
 }
@@ -251,7 +261,8 @@ type NodeMigrationSpec struct {
 	// recoveryRequest asks the operator to recheck one blocked action. When omitted,
 	// no recovery recheck is requested. It is an action-bound request, not evidence
 	// that the action is inactive or authority to replay it. Runtime validation and
-	// authorization are not performed by schema.
+	// authorization are not performed by schema. Unlike the rest of the migration
+	// configuration, it can be added, changed, or removed after the migration starts.
 	// +optional
 	RecoveryRequest *NodeMigrationRecoveryRequest `json:"recoveryRequest,omitempty"`
 }
@@ -351,8 +362,10 @@ type VmwareCloudFoundationMigrationStatus struct {
 	// holds the single inferred pair. Until the migration starts, each preflight
 	// run replaces it with the mapping resolved for the current spec. Once the
 	// migration has started the controller treats this field as write-once.
+	// At most 64 pairs can be recorded, matching the spec's limit.
 	// +optional
 	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=64
 	FailureDomainMappings []FailureDomainMapping `json:"failureDomainMappings,omitempty"`
 
 	// workerMachineSetNames records the destination worker MachineSet names
@@ -1128,8 +1141,20 @@ const (
 // cluster from its current VMware vCenter environment to a destination vCenter.
 // The operator reconciles only the singleton named "cluster" in the
 // "openshift-vcf-migration" namespace.
+//
+// Once status.startTime is set, the migration configuration in spec is frozen.
+// State can change to Running or Paused, and nodeMigration.recoveryRequest
+// remains editable. An existing failureDomainMappings list can be repaired to
+// match the effective pairs recorded in status. Reordering entries is not a
+// change; optional configuration fields cannot be added or removed.
+// Metadata, finalizer, deletion, and status updates are not restricted.
 // +kubebuilder:validation:XValidation:rule="has(self.spec.failureDomainMappings) || size(self.spec.failureDomains) == 1 || (has(self.status) && has(self.status.failureDomainMappings) && size(self.status.failureDomainMappings) > 0)",message="failureDomainMappings is required when more than one failureDomain is defined until effective mappings are recorded"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startTime) || !has(self.spec.migrateStorage) || !self.spec.migrateStorage || (has(oldSelf.spec.migrateStorage) && oldSelf.spec.migrateStorage)",message="migrateStorage cannot be enabled after the migration has started"
+// +kubebuilder:validation:XValidation:rule="oldSelf.hasValue() || !has(self.spec.migrateStorage) || !self.spec.migrateStorage || self.spec.state in ['Pending', 'Planning']",optionalOldSelf=true,fieldPath=".spec.state",message="a migration with migrateStorage enabled must be created in Pending or Planning"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec.migrateStorage) && self.spec.migrateStorage) == (has(oldSelf.spec.migrateStorage) && oldSelf.spec.migrateStorage) || ((!has(oldSelf.status) || !has(oldSelf.status.startTime)) && oldSelf.spec.state in ['Pending', 'Planning'] && self.spec.state in ['Pending', 'Planning'])",fieldPath=".spec.migrateStorage",message="migrateStorage can only be changed before the migration starts and while both the old and new states are Pending or Planning"
+// +kubebuilder:validation:XValidation:rule="((!has(oldSelf.status) || !has(oldSelf.status.startTime)) && oldSelf.spec.state in ['Pending', 'Planning'] && self.spec.state in ['Pending', 'Planning']) || (has(self.spec.storage) == has(oldSelf.spec.storage) && (!has(self.spec.storage) || self.spec.storage == oldSelf.spec.storage))",fieldPath=".spec.storage",message="storage can only be changed before migration starts and while both the old and new states are Pending or Planning"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startTime) || self.spec.state == oldSelf.spec.state || self.spec.state in ['Running', 'Paused']",fieldPath=".spec.state",message="after the migration starts, state can only change to Running or Paused"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startTime) || (has(self.spec.failureDomainMappings) == has(oldSelf.spec.failureDomainMappings) && (!has(self.spec.failureDomainMappings) || self.spec.failureDomainMappings == oldSelf.spec.failureDomainMappings || (size(oldSelf.spec.failureDomainMappings) > 0 && has(oldSelf.status.failureDomainMappings) && size(self.spec.failureDomainMappings) == size(oldSelf.status.failureDomainMappings) && self.spec.failureDomainMappings.all(pair, oldSelf.status.failureDomainMappings.exists(recorded, pair.source == recorded.source && pair.destination == recorded.destination)))))",fieldPath=".spec.failureDomainMappings",message="failureDomainMappings cannot be changed after the migration starts except to restore the recorded status mapping"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startTime) || (self.spec.targetVCenterCredentialsSecret == oldSelf.spec.targetVCenterCredentialsSecret && self.spec.failureDomains == oldSelf.spec.failureDomains && has(self.spec.nodeMigration) == has(oldSelf.spec.nodeMigration) && (!has(self.spec.nodeMigration) || (self.spec.nodeMigration.workers == oldSelf.spec.nodeMigration.workers && self.spec.nodeMigration.controlPlane == oldSelf.spec.nodeMigration.controlPlane)))",message="migration configuration cannot be changed after the migration starts"
 type VmwareCloudFoundationMigration struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

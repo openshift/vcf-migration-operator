@@ -214,6 +214,35 @@ var _ = Describe("NodeMigration API validation", func() {
 		Entry("Cold", VMotionModeCold),
 	)
 
+	DescribeTable("rejects combining storage migration with VMotion",
+		func(mode VMotionMode) {
+			const conflict = "migrateStorage cannot be true when VMotion is selected for node migration"
+
+			By("creating a migration with both options")
+			resource := baseResource(uniqueName())
+			resource.Spec.MigrateStorage = true
+			resource.Spec.NodeMigration = vmotionConfig(mode)
+			expectInvalid(k8sClient.Create(ctx, resource), conflict)
+
+			By("enabling storage migration on a migration that uses VMotion")
+			resource = baseResource(uniqueName())
+			resource.Spec.NodeMigration = vmotionConfig(mode)
+			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+			resource.Spec.MigrateStorage = true
+			expectInvalid(k8sClient.Update(ctx, resource), conflict)
+
+			By("selecting VMotion on a storage-enabled migration that uses Recreate")
+			resource = baseResource(uniqueName())
+			resource.Spec.MigrateStorage = true
+			resource.Spec.NodeMigration = &NodeMigrationSpec{Workers: recreateRole(), ControlPlane: recreateRole()}
+			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+			resource.Spec.NodeMigration = vmotionConfig(mode)
+			expectInvalid(k8sClient.Update(ctx, resource), conflict)
+		},
+		Entry("Hot", VMotionModeHot),
+		Entry("Cold", VMotionModeCold),
+	)
+
 	DescribeTable("rejects VMotion without a template",
 		func(mode VMotionMode) {
 			resource := baseResource(uniqueName())

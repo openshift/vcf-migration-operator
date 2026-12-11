@@ -190,7 +190,7 @@ operator-push: ## Push the manager container image.
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
-	$(KUSTOMIZE) build config/default > dist/install.yaml
+	$(KUSTOMIZE) build config/install > dist/install.yaml
 
 ##@ Deployment
 
@@ -209,11 +209,11 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
-	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
+	$(KUSTOMIZE) build config/install | $(KUBECTL) apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
+	$(KUSTOMIZE) build config/install | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 ##@ Dependencies
 
@@ -372,3 +372,8 @@ catalog-build: opm ## Build a catalog image.
 .PHONY: catalog-push
 catalog-push: ## Push a catalog image.
 	$(MAKE) operator-push IMG=$(CATALOG_IMG)
+
+.PHONY: bundle-index-image
+bundle-index-image: ## Build and push the operator, bundle, and file-based catalog images (REGISTRY=... VERSION=...).
+	@MAKE_COMMAND="$(MAKE_COMMAND)" LOCALBIN="$(LOCALBIN)" OPM="$(OPM)" CHANNELS="$(CHANNELS)" DEFAULT_CHANNEL="$(DEFAULT_CHANNEL)" \
+		hack/create-bundle-index-image.sh "$(REGISTRY)" "$(VERSION)" $(CONTAINER_TOOL)

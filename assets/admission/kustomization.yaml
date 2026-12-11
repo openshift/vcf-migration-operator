@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- storage-planning-policy.yaml
+- storage-planning-binding.yaml
+configurations:
+- kustomizeconfig.yaml

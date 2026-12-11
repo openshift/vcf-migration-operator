@@ -5,24 +5,27 @@
 - OpenShift cluster running on VMware vSphere
 - Access to both source and target vCenter instances
 - Cluster admin privileges
+- Kubernetes 1.30+ with the `admissionregistration.k8s.io/v1`
+  ValidatingAdmissionPolicy API available
 - vSphere CSI storage removed from the cluster (required by preflight; see [Preflight: vSphere CSI storage](#preflight-vsphere-csi-storage) below)
 
 ## Install the Operator
 
-1. Build and push the operator and bundle images:
+1. Build and push the operator, bundle, and file-based catalog images. Log in
+   to a registry namespace where you can push all three images:
 
-```bash
-make operator-image operator-push IMG=<registry>/vcf-migration-operator:latest
-make bundle-build bundle-push BUNDLE_IMG=<registry>/vcf-migration-operator-bundle:v0.1.0
-```
+   ```bash
+   make bundle-index-image REGISTRY=quay.io/your-namespace VERSION=0.1.0
+   ```
 
-2. Build and push the catalog image:
+   `VERSION` is the bundle's semantic version, without a `v` prefix. The
+   command generates a bundle referencing the operator image in a temporary
+   directory, leaving the checkout unchanged. After publishing, it prints all
+   three image references and an `oc apply` command with the resources from
+   steps 2–4.
 
-```bash
-make catalog-build catalog-push CATALOG_IMG=<registry>/vcf-migration-operator-catalog:v0.1.0
-```
-
-3. Create the `CatalogSource` on the cluster:
+2. Create the `CatalogSource` on the cluster, using the catalog image from
+   your registry namespace:
 
 ```yaml
 apiVersion: operators.coreos.com/v1alpha1
@@ -32,11 +35,11 @@ metadata:
   namespace: openshift-marketplace
 spec:
   sourceType: grpc
-  image: <registry>/vcf-migration-operator-catalog:v0.1.0
+  image: quay.io/your-namespace/vcf-migration-operator-catalog:v0.1.0
   displayName: VCF Migration Operator
 ```
 
-4. Create the target namespace and an `OperatorGroup`:
+3. Create the target namespace and an `OperatorGroup`:
 
 ```yaml
 apiVersion: v1
@@ -54,7 +57,7 @@ spec: {}
 
 The operator's ClusterServiceVersion only supports the `AllNamespaces` install mode. An OperatorGroup scoped to `targetNamespaces` fails the CSV with `UnsupportedOperatorGroup`; use an empty `spec: {}` as shown above.
 
-5. Install from OperatorHub in the OpenShift console, or create a `Subscription`:
+4. Install from OperatorHub in the OpenShift console, or create a `Subscription`:
 
 ```yaml
 apiVersion: operators.coreos.com/v1alpha1
@@ -67,6 +70,81 @@ spec:
   name: vcf-migration-operator
   source: vcf-migration-operator
   sourceNamespace: openshift-marketplace
+```
+
+## Install storage planning admission validation
+
+The operator automatically installs and maintains the storage planning policy
+and its enforcing binding when it starts, even before a migration exists.
+The manifests are embedded in the operator binary from `assets/admission/`;
+they are not installed by OLM. The operator repairs deleted or changed resources
+and updates their configuration when the operator is upgraded.
+
+The operator deployment can become ready before the policy and binding are
+installed. Before creating a migration, wait for both resources to appear and
+inspect them:
+
+```bash
+oc get validatingadmissionpolicy storage-planning.migration.openshift.io -o yaml
+oc get validatingadmissionpolicybinding storage-planning.migration.openshift.io
+```
+
+Check that the policy has no `status.typeChecking.expressionWarnings` and that
+the binding specifies `validationActions: [Deny]`. Use the enforcement probe
+below to confirm that the API server has activated the binding.
+If installation or repair fails, inspect the operator logs and its RBAC.
+The pinned Operator SDK v1.42.0 rejects these resource kinds in `registry+v1`
+bundles, which is why the operator maintains them itself.
+
+The policy rejects starting storage migration without a successful, current
+plan. See [Storage planning admission](../dev/api.md#storage-planning-admission).
+
+### Verify storage planning admission enforcement
+
+The API server activates the binding asynchronously. Create a disposable
+storage-enabled migration in `Planning` in `default`. The operator only
+reconciles `openshift-vcf-migration/cluster`, so this probe has no plan and
+requires no real vCenter or credentials.
+
+```bash
+probe=$(oc create -n default -f - -o name <<'EOF'
+apiVersion: migration.openshift.io/v1alpha1
+kind: VmwareCloudFoundationMigration
+metadata:
+  generateName: storage-admission-probe-
+spec:
+  state: Planning
+  migrateStorage: true
+  targetVCenterCredentialsSecret:
+    name: unused-probe-credentials
+  failureDomains:
+    - name: probe
+      region: probe-region
+      zone: probe-zone
+      server: vcenter.example.com
+      topology:
+        datacenter: ProbeDC
+        computeCluster: /ProbeDC/host/ProbeCluster
+        datastore: /ProbeDC/datastore/ProbeDatastore
+        networks: ["VM Network"]
+        resourcePool: /ProbeDC/host/ProbeCluster/Resources
+        template: /ProbeDC/vm/probe-template
+EOF
+)
+oc patch -n default "$probe" --type merge --dry-run=server \
+  -p '{"spec":{"state":"Running"}}'
+```
+
+The dry-run must return `Forbidden` and name the
+`storage-planning.migration.openshift.io` policy. If the patch succeeds,
+retry it with `--dry-run=server` after the binding has had time to activate.
+If another error occurs or the policy still does not deny the request,
+resolve that before creating a real migration.
+
+Delete the probe after verification:
+
+```bash
+oc delete -n default "$probe"
 ```
 
 ## Create the Target vCenter Secret
@@ -186,4 +264,12 @@ Remove the operator from OperatorHub or delete the `Subscription` and `ClusterSe
 ```bash
 oc delete subscription vcf-migration-operator -n openshift-vcf-migration
 oc delete csv -n openshift-vcf-migration -l operators.coreos.com/vcf-migration-operator.openshift-vcf-migration=
+```
+
+After uninstalling the operator, remove the cluster-scoped admission resources
+that it maintained. OLM does not remove operator-created resources. Use a
+checkout matching the uninstalled release:
+
+```bash
+oc delete -k config/admission
 ```

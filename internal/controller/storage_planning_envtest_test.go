@@ -18,85 +18,146 @@ import (
 )
 
 var _ = Describe("Storage planning against the API server", func() {
-	It("persists blocker changes and revalidates Planning to Running before disruption", func() {
-		r, m := planningFixture(GinkgoT(), func(r *VmwareCloudFoundationMigrationReconciler, _ *migrationv1alpha1.VmwareCloudFoundationMigration) {
-			r.Client = k8sClient
-		})
-		targetFD := m.Spec.FailureDomains[0].Name
-		m.UID = ""
-		m.ResourceVersion = ""
-		m.Generation = 0
-		m.Status = migrationv1alpha1.VmwareCloudFoundationMigrationStatus{}
-		Expect(k8sClient.Create(ctx, m)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), m)).To(Succeed())
-			Expect(k8sClient.Delete(ctx, m)).To(Succeed())
-			releaseMigrationFinalizer(ctx, m)
-		})
-		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "app"}}
-		if err := k8sClient.Create(ctx, namespace); err != nil {
-			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
+	Context("with a storage-enabled migration in Planning", func() {
+		var (
+			r       *VmwareCloudFoundationMigrationReconciler
+			m       *migrationv1alpha1.VmwareCloudFoundationMigration
+			req     ctrl.Request
+			planKey client.ObjectKey
+		)
+
+		reconcile := func() ctrl.Result {
+			GinkgoHelper()
+			result, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
+			return result
 		}
-		util.SetCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "preflight validated")
-		Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
-		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)}
-		result, err := r.Reconcile(ctx, req)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(storage.PlanningResync))
-		Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
-		Expect(m.Status.StartTime).To(BeNil())
-		Expect(apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionReady).Reason).To(Equal(migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning))
-		Expect(apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionDestinationInitialized)).To(BeNil())
-		swm := &migrationv1alpha1.StorageWorkloadMigration{}
-		swmKey := client.ObjectKey{Namespace: "app", Name: storage.PlanName(m)}
-		Expect(k8sClient.Get(ctx, swmKey, swm)).To(Succeed())
-		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, swm)).To(Succeed()) })
-		Expect(swm.Status.Phase).To(Equal(migrationv1alpha1.StorageWorkloadMigrationPhasePlanning))
-		Expect(swm.Status.Volumes).To(HaveLen(1))
-		pvc, err := r.KubeClient.CoreV1().PersistentVolumeClaims("app").Get(ctx, "data", metav1.GetOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		pvc.Annotations = map[string]string{storageplan.TargetFailureDomainAnnotation: "missing"}
-		_, err = r.KubeClient.CoreV1().PersistentVolumeClaims("app").Update(ctx, pvc, metav1.UpdateOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = r.Reconcile(ctx, req)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
-		Expect(apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned).Status).To(Equal(metav1.ConditionFalse))
-		Expect(k8sClient.Get(ctx, swmKey, swm)).To(Succeed())
-		Expect(swm.Status.Volumes[0].Blockers[0].Reason).To(Equal("TargetFailureDomainInvalid"))
-		pvc.Annotations[storageplan.TargetFailureDomainAnnotation] = targetFD
-		_, err = r.KubeClient.CoreV1().PersistentVolumeClaims("app").Update(ctx, pvc, metav1.UpdateOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = r.Reconcile(ctx, req)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
-		Expect(apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned).Status).To(Equal(metav1.ConditionTrue))
-		oldGeneration := m.Generation
-		m.Spec.State = migrationv1alpha1.MigrationStateRunning
-		Expect(k8sClient.Update(ctx, m)).To(Succeed())
-		Expect(m.Generation).To(BeNumerically(">", oldGeneration))
-		_, err = r.Reconcile(ctx, req)
-		Expect(err).To(MatchError(ContainSubstring("target credentials secret")))
-		Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
-		preflight := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
-		Expect(preflight.Status).To(Equal(metav1.ConditionFalse))
-		Expect(preflight.ObservedGeneration).To(Equal(m.Generation))
-		Expect(m.Status.StartTime).To(BeNil())
-		// Once infrastructure revalidation passes, storage must also re-run for the new generation.
-		util.SetCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "revalidated")
-		Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
-		pv, err := r.KubeClient.CoreV1().PersistentVolumes().Get(ctx, "pv", metav1.GetOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		pv.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
-		_, err = r.KubeClient.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = r.Reconcile(ctx, req)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
-		storageCondition := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
-		Expect(storageCondition.Status).To(Equal(metav1.ConditionFalse))
-		Expect(storageCondition.ObservedGeneration).To(Equal(m.Generation))
-		Expect(m.Status.StartTime).To(BeNil())
+
+		BeforeEach(func() {
+			r, m = planningFixture(GinkgoT(), func(r *VmwareCloudFoundationMigrationReconciler, _ *migrationv1alpha1.VmwareCloudFoundationMigration) {
+				r.Client = k8sClient
+			})
+			m.UID = ""
+			m.ResourceVersion = ""
+			m.Generation = 0
+			m.Status = migrationv1alpha1.VmwareCloudFoundationMigrationStatus{}
+			Expect(k8sClient.Create(ctx, m)).To(Succeed())
+			req = ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)}
+			DeferCleanup(func() {
+				Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+				releaseMigrationFinalizer(ctx, m)
+			})
+
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "app"}}
+			if err := k8sClient.Create(ctx, namespace); err != nil {
+				Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
+			}
+			planKey = client.ObjectKey{Namespace: namespace.Name, Name: storage.PlanName(m)}
+			DeferCleanup(func() {
+				plan := &migrationv1alpha1.StorageWorkloadMigration{
+					ObjectMeta: metav1.ObjectMeta{Namespace: planKey.Namespace, Name: planKey.Name},
+				}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, plan))).To(Succeed())
+			})
+
+			util.SetCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "preflight validated")
+			Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+		})
+
+		It("persists the storage plan and waits for Running without starting", func() {
+			Expect(reconcile().RequeueAfter).To(Equal(storage.PlanningResync))
+
+			Expect(m.Status.StartTime).To(BeNil())
+			ready := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Reason).To(Equal(migrationv1alpha1.ReasonWaitingOnRunningAfterPlanning))
+			Expect(apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionDestinationInitialized)).To(BeNil())
+
+			plan := &migrationv1alpha1.StorageWorkloadMigration{}
+			Expect(k8sClient.Get(ctx, planKey, plan)).To(Succeed())
+			Expect(plan.Status.Phase).To(Equal(migrationv1alpha1.StorageWorkloadMigrationPhasePlanning))
+			Expect(plan.Status.Volumes).To(HaveLen(1))
+		})
+
+		It("persists a new volume blocker and clears it when the PVC is corrected", func() {
+			reconcile()
+
+			claims := r.KubeClient.CoreV1().PersistentVolumeClaims(planKey.Namespace)
+			pvc, err := claims.Get(ctx, "data", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			pvc.Annotations = map[string]string{storageplan.TargetFailureDomainAnnotation: "missing"}
+			pvc, err = claims.Update(ctx, pvc, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			reconcile()
+
+			planned := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+			Expect(planned).NotTo(BeNil())
+			Expect(planned.Status).To(Equal(metav1.ConditionFalse))
+			plan := &migrationv1alpha1.StorageWorkloadMigration{}
+			Expect(k8sClient.Get(ctx, planKey, plan)).To(Succeed())
+			Expect(plan.Status.Volumes).To(HaveLen(1))
+			Expect(plan.Status.Volumes[0].Blockers).NotTo(BeEmpty())
+			Expect(plan.Status.Volumes[0].Blockers[0].Reason).To(Equal("TargetFailureDomainInvalid"))
+
+			pvc.Annotations[storageplan.TargetFailureDomainAnnotation] = m.Spec.FailureDomains[0].Name
+			_, err = claims.Update(ctx, pvc, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			reconcile()
+
+			planned = apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+			Expect(planned).NotTo(BeNil())
+			Expect(planned.Status).To(Equal(metav1.ConditionTrue))
+			Expect(k8sClient.Get(ctx, planKey, plan)).To(Succeed())
+			Expect(plan.Status.Volumes).To(HaveLen(1))
+			Expect(plan.Status.Volumes[0].Blockers).To(BeEmpty())
+		})
+
+		Context("when entering Running after successful planning", func() {
+			BeforeEach(func() {
+				reconcile()
+				planned := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+				Expect(planned).NotTo(BeNil())
+				Expect(planned.Status).To(Equal(metav1.ConditionTrue))
+
+				plannedGeneration := m.Generation
+				m.Spec.State = migrationv1alpha1.MigrationStateRunning
+				Expect(k8sClient.Update(ctx, m)).To(Succeed())
+				Expect(m.Generation).To(BeNumerically(">", plannedGeneration))
+			})
+
+			It("blocks execution when infrastructure revalidation fails", func() {
+				_, err := r.Reconcile(ctx, req)
+				Expect(err).To(MatchError(ContainSubstring("target credentials secret")))
+
+				Expect(k8sClient.Get(ctx, req.NamespacedName, m)).To(Succeed())
+				preflight := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+				Expect(preflight).NotTo(BeNil())
+				Expect(preflight.Status).To(Equal(metav1.ConditionFalse))
+				Expect(preflight.ObservedGeneration).To(Equal(m.Generation))
+				Expect(m.Status.StartTime).To(BeNil())
+			})
+
+			It("blocks execution when storage revalidation finds a new blocker", func() {
+				util.SetCondition(m, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "revalidated")
+				Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+				volumes := r.KubeClient.CoreV1().PersistentVolumes()
+				pv, err := volumes.Get(ctx, "pv", metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				pv.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
+				_, err = volumes.Update(ctx, pv, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				reconcile()
+
+				planned := apimeta.FindStatusCondition(m.Status.Conditions, migrationv1alpha1.ConditionStoragePlanned)
+				Expect(planned).NotTo(BeNil())
+				Expect(planned.Status).To(Equal(metav1.ConditionFalse))
+				Expect(planned.ObservedGeneration).To(Equal(m.Generation))
+				Expect(m.Status.StartTime).To(BeNil())
+			})
+		})
 	})
 
 	It("rejects enabling migrateStorage after the migration has started", func() {
@@ -127,6 +188,6 @@ var _ = Describe("Storage planning against the API server", func() {
 		m.Spec.MigrateStorage = true
 		err := k8sClient.Update(ctx, m)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "Update error: %v", err)
-		Expect(err).To(MatchError(ContainSubstring("migrateStorage cannot be enabled after the migration has started")))
+		Expect(err).To(MatchError(ContainSubstring("migrateStorage can only be changed before the migration starts")))
 	})
 })

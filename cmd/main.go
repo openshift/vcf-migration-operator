@@ -48,7 +48,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
+	"github.com/openshift/vcf-migration-operator/assets"
 	"github.com/openshift/vcf-migration-operator/internal/controller"
+	"github.com/openshift/vcf-migration-operator/internal/controller/staticassets"
 	"github.com/openshift/vcf-migration-operator/internal/controller/storage"
 	"github.com/openshift/vcf-migration-operator/internal/server"
 	// +kubebuilder:scaffold:imports
@@ -190,6 +192,17 @@ func main() {
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
+		os.Exit(1)
+	}
+
+	staticObjects, err := assets.Objects()
+	if err != nil {
+		setupLog.Error(err, "unable to load static assets")
+		os.Exit(1)
+	}
+	staticAssets := staticassets.NewReconciler(mgr.GetClient(), mgr.GetAPIReader(), staticObjects)
+	if err := staticAssets.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "static-assets")
 		os.Exit(1)
 	}
 

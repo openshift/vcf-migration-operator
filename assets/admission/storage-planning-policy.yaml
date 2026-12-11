@@ -1,0 +1,52 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: storage-planning.migration.openshift.io
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["migration.openshift.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["vmwarecloudfoundationmigrations"]
+      scope: Namespaced
+  matchConditions:
+  - name: storage-requested-in-running
+    expression: >-
+      has(object.spec) && has(object.spec.migrateStorage) &&
+      object.spec.migrateStorage && object.spec.state == 'Running'
+  - name: migration-not-started
+    expression: >-
+      oldObject == null || !has(oldObject.status) || !has(oldObject.status.startTime)
+  # Once admitted, metadata-only updates and status reports must remain possible.
+  # A spec edit while waiting in Running must go back through Planning.
+  - name: entering-running-or-editing-spec
+    expression: >-
+      oldObject == null || oldObject.spec.state != 'Running' ||
+      object.spec != oldObject.spec
+  validations:
+  - expression: >-
+      oldObject != null && oldObject.spec.state == 'Planning'
+    message: "Storage migration must be planned first: set spec.state to Planning and wait for planning to complete before setting Running"
+    reason: Forbidden
+  # CRD type checking does not expose metadata.generation, but admission
+  # evaluation receives it on the stored object.
+  - expression: >-
+      oldObject != null && has(oldObject.status) && has(oldObject.status.conditions) &&
+      ['InfrastructurePrepared', 'StoragePlanned'].all(conditionType,
+        oldObject.status.conditions.exists(c,
+          c.type == conditionType && c.status == 'True' && c.reason == 'Completed' &&
+          has(c.observedGeneration) &&
+          c.observedGeneration == dyn(oldObject.metadata).generation))
+    message: "Cannot start storage migration: InfrastructurePrepared and StoragePlanned must be True with reason Completed for the current generation"
+    reason: Forbidden
+  # At runtime the spec is a map. Use dyn for key iteration because schema-aware
+  # type checking sees a typed object. Compare both key sets to catch removals.
+  - expression: >-
+      oldObject != null &&
+      dyn(object.spec).all(key,
+        key == 'state' || (key in dyn(oldObject.spec) && dyn(object.spec)[key] == dyn(oldObject.spec)[key])) &&
+      dyn(oldObject.spec).all(key, key == 'state' || key in dyn(object.spec))
+    message: "Starting storage migration may change only spec.state; edit configuration in Planning and wait for a fresh successful plan"
+    reason: Forbidden

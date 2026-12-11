@@ -50,9 +50,17 @@ The Makefile defaults to Podman. The Dockerfile's Go builder must satisfy `go.mo
      -n openshift-vcf-migration --timeout=10m
    ```
 
-4. Uninstall the operator:
+4. The running operator automatically installs and maintains the storage planning
+   admission policy and binding from its embedded assets. Before creating a
+   migration, follow the
+   [admission verification steps](install-with-olm.md#verify-storage-planning-admission-enforcement).
 
-   ```bash
-   operator-sdk cleanup vcf-migration-operator --namespace openshift-vcf-migration
-   ```
+## Uninstall
 
+```bash
+operator-sdk cleanup vcf-migration-operator --namespace openshift-vcf-migration
+```
+
+Follow the
+[OLM uninstall instructions](install-with-olm.md#uninstall) to remove those
+cluster-scoped resources separately.
