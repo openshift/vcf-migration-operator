@@ -563,17 +563,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) listVMotionVMInventory(ctx co
 	if err != nil {
 		return vsphere.VMotionInventory{}, fmt.Errorf("getting credentials for source vCenter %s: %w", liveServer, err)
 	}
-	session, err := vsphere.NewSession(vsphereCtx, vsphere.Params{
-		Server: liveServer, Datacenter: sourceVC.Datacenters[0], Username: username, Password: password,
-	})
+	session, err := util.GetVSphereSession(vsphereCtx, liveServer, sourceVC.Datacenters[0], username, password)
 	if err != nil {
 		return vsphere.VMotionInventory{}, fmt.Errorf("connecting to source vCenter %s/%s: %w", liveServer, sourceVC.Datacenters[0], err)
 	}
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(vsphereCtx), 30*time.Second)
-		defer closeCancel()
-		session.Close(closeCtx)
-	}()
+	// Session is cache-shared via GetOrCreate; preflight's ClearSessions owns logout.
 	return vsphere.ListVMotionVMInventory(vsphereCtx, session, sourceVC.Server, sourceFailureDomains, biosUUIDs)
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -894,8 +895,8 @@ func TestVMotionInventoryUsesLiveServerSpelling(t *testing.T) {
 			}
 			r := &VmwareCloudFoundationMigrationReconciler{KubeClient: fakekube.NewClientset(secret)}
 			_, err = r.listVMotionVMInventory(context.Background(), sourceVC, connectionServer, nil, nil)
-			if err == nil || !strings.Contains(err.Error(), "tls: failed to verify certificate") {
-				t.Fatalf("listVMotionVMInventory error = %v, want live credentials accepted followed by untrusted TLS rejection", err)
+			if err != nil && strings.Contains(err.Error(), "failed to verify certificate") {
+				t.Fatalf("listVMotionVMInventory error = %v, want insecure session accepting the live server certificate like the rest of the operator", err)
 			}
 			select {
 			case name := <-helloNames:
@@ -912,8 +913,13 @@ func TestVMotionInventoryUsesLiveServerSpelling(t *testing.T) {
 	}
 }
 
-func TestVMotionInventoryRejectsUntrustedSourceCertificate(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+// The operator-wide TLS policy for vCenter sessions skips certificate
+// verification (see util.GetVSphereSession); VMotion inventory must not be
+// stricter than every other source/destination connection or CI vCenters
+// with untrusted certificates can never be inventoried.
+func TestVMotionInventoryAcceptsUntrustedSourceCertificate(t *testing.T) {
+	var reached atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
 	defer server.Close()
 	serverName := strings.TrimPrefix(server.URL, "https://")
 	secret := &corev1.Secret{
@@ -931,8 +937,11 @@ func TestVMotionInventoryRejectsUntrustedSourceCertificate(t *testing.T) {
 		nil,
 		[]string{"11111111-1111-4111-8111-111111111111"},
 	)
-	if err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") {
-		t.Fatalf("listVMotionVMInventory error = %v, want untrusted TLS certificate rejection", err)
+	if err != nil && strings.Contains(err.Error(), "certificate signed by unknown authority") {
+		t.Fatalf("listVMotionVMInventory error = %v, want insecure session accepting the untrusted source certificate", err)
+	}
+	if !reached.Load() {
+		t.Fatal("inventory never reached the untrusted TLS endpoint")
 	}
 }
 
