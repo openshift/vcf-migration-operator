@@ -15,6 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
+	"github.com/openshift/vcf-migration-operator/internal/openshift"
+	"github.com/openshift/vcf-migration-operator/internal/util"
 	"github.com/openshift/vcf-migration-operator/internal/vsphere"
 )
 
@@ -113,15 +115,19 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 		if err := validateVMotionSelection(latest.Spec.NodeMigration); err != nil {
 			return false, err
 		}
-		if latest.Spec.NodeMigration.Workers.VMotion.Mode != s.FrozenPlan.Mode {
+		node := vmotionActionNode(s, nodeName)
+		if node == nil || node.NodeUID == "" || node.VMBIOSUUID == "" {
+			return false, fmt.Errorf("claiming VMotion action: node identity is not frozen")
+		}
+		roleSpec := latest.Spec.NodeMigration.Workers
+		if vmotionRoleForNode(s, nodeName) == s.ControlPlane {
+			roleSpec = latest.Spec.NodeMigration.ControlPlane
+		}
+		if roleSpec.VMotion == nil || roleSpec.VMotion.Mode != s.FrozenPlan.Mode {
 			return false, fmt.Errorf("claiming VMotion action: selected mode changed")
 		}
 		if s.ActiveAction != nil && !terminalVMotionObservation(s.ActiveAction.ObservationState) {
 			return false, nil
-		}
-		node := vmotionActionNode(s, nodeName)
-		if node == nil || node.NodeUID == "" || node.VMBIOSUUID == "" {
-			return false, fmt.Errorf("claiming VMotion action: node identity is not frozen")
 		}
 		if !reflect.DeepEqual(node, vmotionActionNode(expected.Status.NodeMigration, nodeName)) {
 			return false, nil
@@ -221,8 +227,16 @@ func targetVMotionPlacement(m *migrationv1alpha1.VmwareCloudFoundationMigration,
 	if n.TargetDatacenter == "" {
 		return vsphere.VMotionPlacement{}, fmt.Errorf("resolving frozen VMotion destination for node %q: target datacenter is not recorded", n.Name)
 	}
+	folder := ""
+	for _, fd := range m.Spec.FailureDomains {
+		if fd.Name == n.TargetFailureDomain {
+			folder = fd.Topology.Folder
+			break
+		}
+	}
 	return vsphere.VMotionPlacement{VCenter: m.Status.NodeMigration.FrozenPlan.DestinationVCenter, Datacenter: n.TargetDatacenter,
-		FailureDomain: n.TargetFailureDomain, ResourcePool: n.TargetResourcePool, Datastore: n.TargetDatastore, Network: n.TargetNetwork}, nil
+		FailureDomain: n.TargetFailureDomain, ResourcePool: n.TargetResourcePool, Datastore: n.TargetDatastore,
+		Network: effectiveVMotionNetwork(n.TargetDatacenter, n.TargetNetwork), Folder: folder}, nil
 }
 
 func sameVMotionAction(a, b *migrationv1alpha1.NodeMigrationAction) bool {
@@ -444,22 +458,110 @@ func hotWorkerActionCanAdvance(expected, latest *migrationv1alpha1.VmwareCloudFo
 	}
 	s := latest.Status.NodeMigration
 	a := s.ActiveAction
-	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot || s.Workers == nil || a == nil || a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM || a.ObservationState != migrationv1alpha1.NodeMigrationObservationSucceeded {
+	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot || a == nil || a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM || a.ObservationState != migrationv1alpha1.NodeMigrationObservationSucceeded {
 		return false
 	}
-	for _, n := range s.Workers.Nodes {
-		if n.Name == a.NodeName && n.RelocationOutcome != nil && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded {
-			return true
-		}
+	n := vmotionActionNode(s, a.NodeName)
+	return n != nil && n.RelocationOutcome != nil && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) vmotionReadBackend(m *migrationv1alpha1.VmwareCloudFoundationMigration) vsphere.VMotionReadOnlyBackend {
+	if r.VMotionBackend != nil {
+		return r.VMotionBackend
 	}
-	return false
+	return r.newProductionVMotionBackend(m)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) vmotionMutationBackend(m *migrationv1alpha1.VmwareCloudFoundationMigration) vsphere.VMotionBackend {
+	if r.VMotionBackend != nil {
+		if b, ok := r.VMotionBackend.(vsphere.VMotionBackend); ok {
+			return b
+		}
+		return nil
+	}
+	return r.newProductionVMotionBackend(m)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) newProductionVMotionBackend(m *migrationv1alpha1.VmwareCloudFoundationMigration) vsphere.VMotionBackend {
+	if r.KubeClient == nil || m == nil {
+		return nil
+	}
+	return vsphere.NewVMotionBackend(func(ctx context.Context, server, dc string) (vsphere.Params, error) {
+		return r.resolveVMotionSessionParams(ctx, m, server, dc)
+	})
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) resolveVMotionSessionParams(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, server, dc string) (vsphere.Params, error) {
+	if m == nil || m.Status.NodeMigration == nil || m.Status.NodeMigration.FrozenPlan == nil {
+		return vsphere.Params{}, fmt.Errorf("resolving VMotion session for %q: frozen plan is missing", server)
+	}
+	plan := m.Status.NodeMigration.FrozenPlan
+	if sameVMotionVCenter(server, plan.SourceVCenter) {
+		targetDC := dc
+		if targetDC == "" {
+			targetDC = plan.SourceDatacenter
+		} else if targetDC != plan.SourceDatacenter {
+			return vsphere.Params{}, fmt.Errorf("resolving VMotion session for %q: datacenter %q does not match frozen source datacenter %q", server, dc, plan.SourceDatacenter)
+		}
+		credServer := plan.SourceVCenter
+		if r.ConfigClient != nil {
+			if infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx); err == nil {
+				if _, liveServer, err := vmotionSourceVCenter(m, infra); err == nil && liveServer != "" {
+					credServer = liveServer
+				}
+			}
+		}
+		username, password, err := openshift.NewSecretManager(r.KubeClient).GetCredentials(ctx, credServer)
+		if err != nil {
+			return vsphere.Params{}, fmt.Errorf("resolving source VMotion credentials for %q: %w", credServer, err)
+		}
+		return vsphere.Params{
+			Server:     credServer,
+			Datacenter: targetDC,
+			Username:   username,
+			Password:   password,
+			Insecure:   true,
+		}, nil
+	}
+	if sameVMotionVCenter(server, plan.DestinationVCenter) {
+		var destServer, targetDC string
+		for i := range m.Spec.FailureDomains {
+			fd := &m.Spec.FailureDomains[i]
+			if !sameVMotionVCenter(fd.Server, server) {
+				continue
+			}
+			if dc == "" {
+				destServer, targetDC = fd.Server, fd.Topology.Datacenter
+				break
+			}
+			if fd.Topology.Datacenter == dc {
+				destServer, targetDC = fd.Server, fd.Topology.Datacenter
+				break
+			}
+		}
+		if destServer == "" || targetDC == "" {
+			return vsphere.Params{}, fmt.Errorf("resolving VMotion session for %q: datacenter %q is not configured for destination vCenter", server, dc)
+		}
+		username, password, err := util.GetTargetCredentials(ctx, r.KubeClient, m, destServer)
+		if err != nil {
+			return vsphere.Params{}, fmt.Errorf("resolving destination VMotion credentials for %q: %w", destServer, err)
+		}
+		return vsphere.Params{
+			Server:     destServer,
+			Datacenter: targetDC,
+			Username:   username,
+			Password:   password,
+			Insecure:   true,
+		}, nil
+	}
+	return vsphere.Params{}, fmt.Errorf("resolving VMotion session: unknown VMotion vCenter %q", server)
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) reconcileVMotionAction(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, ctrl.Result, error) {
 	if !hasVMotionAction(m) || (!m.DeletionTimestamp.IsZero() && m.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == allowDeletionAnnotationValue) {
 		return false, ctrl.Result{}, nil
 	}
-	if err := r.observeVMotionAction(ctx, m, r.VMotionBackend); err != nil {
+	if err := r.observeVMotionAction(ctx, m, r.vmotionReadBackend(m)); err != nil {
 		return true, ctrl.Result{}, err
 	}
 	if !m.DeletionTimestamp.IsZero() {

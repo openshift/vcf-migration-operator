@@ -109,6 +109,27 @@ func TestHotWorkerRecoveryDeadlinePersistsIntervention(t *testing.T) {
 	}
 }
 
+func TestHotWorkerFeasibilityAllowsWarningsAndBlocksErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		findings []vsphere.VMotionFinding
+		wantErr  bool
+	}{
+		{name: "no findings"},
+		{name: "warning finding only", findings: []vsphere.VMotionFinding{{Severity: "Warning", Message: "non-fatal compatibility warning"}}},
+		{name: "error finding blocks", findings: []vsphere.VMotionFinding{{Severity: "Error", Message: "fatal compatibility error"}}, wantErr: true},
+		{name: "unknown severity blocks", findings: []vsphere.VMotionFinding{{Severity: "unknown", Message: "unrecognized"}}, wantErr: true},
+		{name: "warning plus error blocks", findings: []vsphere.VMotionFinding{{Severity: "Warning", Message: "warn"}, {Severity: "Error", Message: "fatal"}}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := evaluateVMotionCheckFindings(context.Background(), executionTestNode, tt.findings)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("evaluateVMotionCheckFindings(%+v) = %v, wantErr=%t", tt.findings, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestHotWorkerRecoveryRejectsLeaseReplacement(t *testing.T) {
 	r, m, backend := newHotRecoveryFixture(t)
 	for range 2 {

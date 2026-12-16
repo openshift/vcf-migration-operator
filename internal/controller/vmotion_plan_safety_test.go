@@ -175,7 +175,7 @@ func TestFrozenNodeDrift(t *testing.T) {
 		Name: "worker-a", NodeUID: "uid-a", ProviderID: "vsphere://11111111-1111-4111-8111-111111111111",
 		VMBIOSUUID: "11111111-1111-4111-8111-111111111111", RequestedMode: migrationv1alpha1.VMotionModeHot,
 		OriginalSchedulingState: migrationv1alpha1.NodeMigrationSchedulingStateSchedulable,
-		TargetFailureDomain:     "target-fd", TargetResourcePool: "/TargetDC/host/Cluster/Resources",
+		TargetFailureDomain:     "target-fd", TargetDatacenter: "TargetDC", TargetResourcePool: "/TargetDC/host/Cluster/Resources",
 		TargetDatastore: "/TargetDC/datastore/DS", TargetNetwork: "/TargetDC/network/Network",
 		SourceInventoryPath: "/SourceDC/vm/worker-a",
 	}}}

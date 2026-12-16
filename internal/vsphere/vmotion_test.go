@@ -83,16 +83,36 @@ func TestVMotionSubmissionUncertainty(t *testing.T) {
 	}
 }
 
-func TestVMotionRejectsUntrustedOrMismatchedResolver(t *testing.T) {
+func TestVMotionRejectsMismatchedResolver(t *testing.T) {
 	for _, p := range []Params{
 		{Server: "other.example.com", Datacenter: "dc"},
 		{Server: "vc.example.com", Datacenter: "other"},
-		{Server: "vc.example.com", Datacenter: "dc", Insecure: true},
 	} {
 		backend := NewVMotionBackend(func(context.Context, string, string) (Params, error) { return p, nil })
 		if _, err := backend.InspectVM(context.Background(), "vc.example.com", "dc", "uuid"); err == nil {
 			t.Fatalf("InspectVM: accepted incompatible resolver %+v", p)
 		}
+	}
+}
+
+func TestVMotionThumbprintHonorsInsecurePolicy(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer server.Close()
+	endpoint, err := url.Parse(server.URL + "/sdk")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	target := &Session{Client: &govmomi.Client{Client: &vim25.Client{Client: soap.NewClient(endpoint, true)}}}
+	if _, err := verifiedVMotionThumbprint(context.Background(), target, false); err == nil {
+		t.Fatal("verifiedVMotionThumbprint(insecure=false): accepted self-signed certificate")
+	}
+	thumbprint, err := verifiedVMotionThumbprint(context.Background(), target, true)
+	if err != nil {
+		t.Fatalf("verifiedVMotionThumbprint(insecure=true): %v", err)
+	}
+	want := soap.ThumbprintSHA256(server.Certificate())
+	if thumbprint != want {
+		t.Fatalf("verifiedVMotionThumbprint = %q, want %q", thumbprint, want)
 	}
 }
 

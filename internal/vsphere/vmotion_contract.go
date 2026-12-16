@@ -49,6 +49,9 @@ type VMotionPlacement struct {
 	Datastore string
 	// Network is the selected destination network path.
 	Network string
+	// Folder is the optional destination VM folder inventory path. When empty,
+	// cross-vCenter relocation uses the destination datacenter's root VM folder.
+	Folder string
 }
 
 // VMotionTaskReference scopes a task ID to the vCenter that created it.

@@ -20,7 +20,7 @@ func validateHotWorkerPlacement(frozen *migrationv1alpha1.NodeMigrationProgress,
 		return fmt.Errorf("verifying Hot worker destination: VM identity, power or inventory evidence is unavailable")
 	}
 	if frozen.TargetDatacenter == "" || frozen.TargetResourcePool == "" || observed.ResourcePoolPath != frozen.TargetResourcePool ||
-		!allHotWorkerPathsMatch(observed.DatastorePaths, frozen.TargetDatastore) || !allHotWorkerPathsMatch(observed.NetworkPaths, frozen.TargetNetwork) {
+		!allHotWorkerPathsMatch(observed.DatastorePaths, frozen.TargetDatastore) || !allHotWorkerPathsMatch(observed.NetworkPaths, effectiveVMotionNetwork(frozen.TargetDatacenter, frozen.TargetNetwork)) {
 		return fmt.Errorf("verifying Hot worker destination: pool, datastore or network differs from frozen placement")
 	}
 	pool, owner := observed.ResourcePoolRef, observed.ResourcePoolOwner
@@ -44,13 +44,13 @@ func allHotWorkerPathsMatch(paths []string, expected string) bool {
 	return true
 }
 
-func validateHotWorkerLease(frozen *migrationv1alpha1.NodeMigrationProgress, node *corev1.Node, lease *coordinationv1.Lease) error {
+func validateHotNodeLease(frozen *migrationv1alpha1.NodeMigrationProgress, expectedRole string, node *corev1.Node, lease *coordinationv1.Lease) error {
 	if frozen == nil || node == nil || node.Name != frozen.Name || node.UID != frozen.NodeUID || node.Spec.ProviderID != frozen.ProviderID || node.DeletionTimestamp != nil {
 		return fmt.Errorf("verifying Hot worker recovery: Node identity changed or is unavailable")
 	}
 	role, err := vmotionNodeRole(node)
-	if err != nil || role != "worker" {
-		return fmt.Errorf("verifying Hot worker recovery: frozen worker role is not preserved")
+	if err != nil || role != expectedRole {
+		return fmt.Errorf("verifying Hot worker recovery: frozen %s role is not preserved", expectedRole)
 	}
 	if lease == nil || lease.Namespace != "kube-node-lease" || lease.Name != node.Name || lease.UID == "" || lease.DeletionTimestamp != nil ||
 		lease.Spec.RenewTime == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != node.Name {
@@ -67,7 +67,11 @@ func validateHotWorkerLease(frozen *migrationv1alpha1.NodeMigrationProgress, nod
 // hotWorkerRecovered accepts only a strictly newer renewal from the same Lease
 // captured after destination verification, plus current Node identity and Ready.
 func hotWorkerRecovered(frozen *migrationv1alpha1.NodeMigrationProgress, node *corev1.Node, lease *coordinationv1.Lease) (bool, error) {
-	if err := validateHotWorkerLease(frozen, node, lease); err != nil {
+	return hotNodeRecovered(frozen, vmotionWorkerRole, node, lease)
+}
+
+func hotNodeRecovered(frozen *migrationv1alpha1.NodeMigrationProgress, expectedRole string, node *corev1.Node, lease *coordinationv1.Lease) (bool, error) {
+	if err := validateHotNodeLease(frozen, expectedRole, node, lease); err != nil {
 		return false, err
 	}
 	if frozen.RecoveryLeaseUID == "" || frozen.RecoveryLeaseRenewTime == nil || frozen.RecoveryStartedAt == nil {

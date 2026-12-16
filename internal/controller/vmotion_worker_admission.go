@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 
 	migrationv1alpha1 "github.com/openshift/vcf-migration-operator/api/v1alpha1"
 	"github.com/openshift/vcf-migration-operator/internal/execution"
@@ -116,11 +117,22 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerPlacement(ctx c
 	if err != nil {
 		return err
 	}
-	// Unknown/warning findings require qualification, not an implicit override.
-	if len(checked.Findings) != 0 {
-		return fmt.Errorf("admitting Hot worker: native feasibility returned unresolved findings")
+	if err := evaluateVMotionCheckFindings(ctx, n.Name, checked.Findings); err != nil {
+		return err
 	}
 	return execution.Check(ctx)
+}
+
+func evaluateVMotionCheckFindings(ctx context.Context, nodeName string, findings []vsphere.VMotionFinding) error {
+	log := klog.FromContext(ctx)
+	for _, f := range findings {
+		if f.Severity == "Warning" {
+			log.V(1).Info("native VMotion check reported nonfatal warning", "node", nodeName, "message", f.Message)
+			continue
+		}
+		return fmt.Errorf("admitting VMotion for node %q: native feasibility returned %q finding: %s", nodeName, f.Severity, f.Message)
+	}
+	return nil
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) validateHotWorkerIdentities(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
@@ -176,13 +188,20 @@ func (r *VmwareCloudFoundationMigrationReconciler) validateHotWorkerIdentities(c
 	return validateVMotionMachineEligibility(identities, machines.Items)
 }
 
+func effectiveVMotionNetwork(datacenter, network string) string {
+	if network == "" || datacenter == "" || strings.HasPrefix(network, "/") {
+		return network
+	}
+	return "/" + strings.TrimPrefix(datacenter, "/") + "/network/" + network
+}
+
 func validateFrozenHotWorkerDestination(m *migrationv1alpha1.VmwareCloudFoundationMigration, frozen *migrationv1alpha1.NodeMigrationProgress) error {
 	for _, fd := range m.Spec.FailureDomains {
 		if fd.Name != frozen.TargetFailureDomain {
 			continue
 		}
 		if !sameVMotionVCenter(fd.Server, m.Status.NodeMigration.FrozenPlan.DestinationVCenter) || fd.Topology.Datacenter != frozen.TargetDatacenter || openshift.EffectiveResourcePool(fd) != frozen.TargetResourcePool ||
-			fd.Topology.Datastore != frozen.TargetDatastore || len(fd.Topology.Networks) != 1 || fd.Topology.Networks[0] != frozen.TargetNetwork {
+			fd.Topology.Datastore != frozen.TargetDatastore || len(fd.Topology.Networks) != 1 || effectiveVMotionNetwork(fd.Topology.Datacenter, fd.Topology.Networks[0]) != effectiveVMotionNetwork(frozen.TargetDatacenter, frozen.TargetNetwork) {
 			return fmt.Errorf("admitting Hot worker: destination differs from frozen placement")
 		}
 		return nil

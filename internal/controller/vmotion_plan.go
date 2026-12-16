@@ -120,6 +120,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileVMotionWorkflow(ctx 
 		if err := r.markMigrationStarted(ctx, migration, baseStatus); err != nil {
 			return ctrl.Result{}, err
 		}
+		if r.canRunVMotionExecutionStages(migration, state) {
+			return r.runVMotionPipeline(ctx, migration, baseStatus, state)
+		}
 	}
 
 	return r.reconcileVMotionPlan(ctx, migration, baseStatus)
@@ -629,6 +632,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 		}
 		// An empty topology.resourcePool means the compute cluster's root pool.
 		resourcePool := openshift.EffectiveResourcePool(*destinationFD)
+		targetNetwork := effectiveVMotionNetwork(destinationFD.Topology.Datacenter, destinationFD.Topology.Networks[0])
 		schedulingState := migrationv1alpha1.NodeMigrationSchedulingStateSchedulable
 		if identity.node.Spec.Unschedulable {
 			schedulingState = migrationv1alpha1.NodeMigrationSchedulingStateUnschedulable
@@ -639,7 +643,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 			VMBIOSUUID: biosUUID, NodeUID: identity.node.UID, ProviderID: identity.node.Spec.ProviderID,
 			OriginalSchedulingState: schedulingState, TargetFailureDomain: destinationFD.Name, TargetDatacenter: destinationFD.Topology.Datacenter,
 			TargetResourcePool: resourcePool, TargetDatastore: destinationFD.Topology.Datastore,
-			TargetNetwork: destinationFD.Topology.Networks[0], SourceInventoryPath: vm.InventoryPath,
+			TargetNetwork: targetNetwork, SourceInventoryPath: vm.InventoryPath,
 		}
 		if identity.role == vmotionControlPlaneRole {
 			status.ControlPlane.Nodes = append(status.ControlPlane.Nodes, progress)
@@ -653,7 +657,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 			OriginalScheduling: schedulingState, TargetFailureDomain: destinationFD.Name,
 			TargetDatacenter: destinationFD.Topology.Datacenter, TargetComputeResource: destinationFD.Topology.ComputeCluster,
 			TargetResourcePool: resourcePool, TargetDatastore: destinationFD.Topology.Datastore,
-			TargetNetwork: destinationFD.Topology.Networks[0],
+			TargetNetwork: targetNetwork,
 		})
 	}
 	status.ControlPlane.Total = int32(len(status.ControlPlane.Nodes))

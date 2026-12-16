@@ -84,7 +84,7 @@ func newHotRecoveryFixture(t *testing.T) (*VmwareCloudFoundationMigrationReconci
 		owner := vsphere.VMotionManagedObjectReference{VCenter: executionTestTargetVC, Datacenter: executionTestTargetDC, Type: "ClusterComputeResource", Value: "cluster"}
 		return vsphere.VMotionVM{BIOSUUID: n.VMBIOSUUID, InventoryPath: "/TargetDC/vm/worker", PowerState: "poweredOn", Host: "/TargetDC/host/cluster/host",
 			ResourcePoolPath: n.TargetResourcePool, ResourcePoolRef: vsphere.VMotionManagedObjectReference{VCenter: executionTestTargetVC, Datacenter: executionTestTargetDC, Type: "ResourcePool", Value: "pool"}, ResourcePoolOwner: owner, HostComputeResourceRef: owner,
-			DatastorePaths: []string{n.TargetDatastore}, NetworkPaths: []string{n.TargetNetwork}}, nil
+			DatastorePaths: []string{n.TargetDatastore}, NetworkPaths: []string{effectiveVMotionNetwork(n.TargetDatacenter, n.TargetNetwork)}}, nil
 	}
 	return r, m, backend
 }

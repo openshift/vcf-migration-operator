@@ -61,8 +61,8 @@ func (b *vmotionBackend) session(ctx context.Context, vc, dc string) (*Session, 
 		// Resolver errors may contain credentials; do not propagate them to status.
 		return nil, Params{}, fmt.Errorf("resolving VMotion credentials: resolver failed")
 	}
-	if SanitizeServer(p.Server) != SanitizeServer(vc) || p.Datacenter == "" || (dc != "" && p.Datacenter != dc) || p.Insecure {
-		return nil, Params{}, fmt.Errorf("resolving VMotion session: scope mismatch or unverified TLS policy")
+	if SanitizeServer(p.Server) != SanitizeServer(vc) || p.Datacenter == "" || (dc != "" && p.Datacenter != dc) {
+		return nil, Params{}, fmt.Errorf("resolving VMotion session: scope mismatch")
 	}
 	s, err := GetOrCreate(ctx, p)
 	if err != nil {
@@ -276,37 +276,56 @@ func relocationSpec(ctx context.Context, source, target *Session, p Params, vm *
 		spec.Folder = configuration.Parent
 	}
 	if sourceID != targetID {
-		folders, err := dc.Folders(ctx)
-		if err != nil {
-			return spec, fmt.Errorf("building cross-vCenter specification: VM folder unavailable")
-		}
-		if err := requireVMotionPrivileges(ctx, target, folders.VmFolder.Reference(), "VirtualMachine.Inventory.Register"); err != nil {
-			return spec, err
-		}
-		thumbprint, err := verifiedVMotionThumbprint(ctx, target)
+		folder, service, err := crossVCenterLocator(ctx, target, dc, p, placement.Folder)
 		if err != nil {
 			return spec, err
 		}
-		spec.Service = &types.ServiceLocator{
-			InstanceUuid: target.Client.ServiceContent.About.InstanceUuid,
-			Url:          target.Client.URL().String(), SslThumbprint: thumbprint,
-			Credential: &types.ServiceLocatorNamePassword{Username: p.Username, Password: p.Password},
-		}
-		folder := folders.VmFolder.Reference()
+		spec.Service = service
 		spec.Folder = &folder
 	}
 	return spec, nil
 }
 
-// verifiedVMotionThumbprint authenticates system trust before supplying a pin
-// for the source vCenter's connection to the destination service.
-func verifiedVMotionThumbprint(ctx context.Context, target *Session) (string, error) {
+func crossVCenterLocator(ctx context.Context, target *Session, dc *object.Datacenter, p Params, folderPath string) (types.ManagedObjectReference, *types.ServiceLocator, error) {
+	folders, err := dc.Folders(ctx)
+	if err != nil {
+		return types.ManagedObjectReference{}, nil, fmt.Errorf("building cross-vCenter specification: VM folder unavailable")
+	}
+	folder := folders.VmFolder.Reference()
+	if folderPath != "" {
+		targetFolder, err := target.Finder.Folder(ctx, folderPath)
+		if err != nil || !exactPlacementPath(folderPath, targetFolder.InventoryPath, dc.InventoryPath+"/vm/") {
+			return types.ManagedObjectReference{}, nil, fmt.Errorf("building cross-vCenter specification: exact scoped VM folder required")
+		}
+		folder = targetFolder.Reference()
+	}
+	if err := requireVMotionPrivileges(ctx, target, folder, "VirtualMachine.Inventory.Register"); err != nil {
+		return types.ManagedObjectReference{}, nil, err
+	}
+	thumbprint, err := verifiedVMotionThumbprint(ctx, target, p.Insecure)
+	if err != nil {
+		return types.ManagedObjectReference{}, nil, err
+	}
+	service := &types.ServiceLocator{
+		InstanceUuid: target.Client.ServiceContent.About.InstanceUuid,
+		Url:          target.Client.URL().String(), SslThumbprint: thumbprint,
+		Credential: &types.ServiceLocatorNamePassword{Username: p.Username, Password: p.Password},
+	}
+	return folder, service, nil
+}
+
+// verifiedVMotionThumbprint retrieves the destination leaf certificate SHA-256
+// thumbprint for cross-vCenter ServiceLocator pinning. When insecure is false,
+// system trust is verified; when insecure is true, it matches the operator-wide
+// TLS policy (util.GetVSphereSession).
+func verifiedVMotionThumbprint(ctx context.Context, target *Session, insecure bool) (string, error) {
 	endpoint := target.Client.URL()
 	address := endpoint.Host
 	if endpoint.Port() == "" {
 		address = net.JoinHostPort(endpoint.Hostname(), "443")
 	}
-	dialer := tls.Dialer{Config: &tls.Config{MinVersion: tls.VersionTLS12}}
+	// #nosec G402 -- matches caller-configured Params.Insecure policy (same as soap.NewClient)
+	dialer := tls.Dialer{Config: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecure}}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return "", fmt.Errorf("verifying relocation destination certificate: TLS handshake failed")

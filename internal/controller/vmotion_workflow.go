@@ -114,7 +114,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) hotWorkerContext(ctx context.
 		if err := r.permissionReader().Get(checkCtx, client.ObjectKeyFromObject(m), latest); err != nil {
 			return err
 		}
-		if !sameVMotionExecution(m, latest) || !canClaimVMotionAction(latest, m) || !reflect.DeepEqual(latest.Status.NodeMigration.Workers, m.Status.NodeMigration.Workers) {
+		if !sameVMotionExecution(m, latest) || !canClaimVMotionAction(latest, m) || !sameVMotionRoleStates(latest.Status.NodeMigration, m.Status.NodeMigration) {
 			return errExecutionStopped
 		}
 		return nil
@@ -267,7 +267,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateHotWorker(ctx context.C
 			return false, fmt.Errorf("updating Hot worker: execution or progress changed")
 		}
 		change(current)
-		role := latest.Status.NodeMigration.Workers
+		role := vmotionRoleForNode(latest.Status.NodeMigration, node.Name)
+		if role == nil {
+			return false, fmt.Errorf("updating Hot node %q: role status not found", node.Name)
+		}
 		role.Succeeded, role.InProgress, role.Pending, role.Failed = 0, 0, 0, 0
 		for _, n := range role.Nodes {
 			switch n.State {
@@ -294,7 +297,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateHotWorker(ctx context.C
 
 func (r *VmwareCloudFoundationMigrationReconciler) expireHotWorkerRecovery(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) error {
 	err := r.updateVMotionExecution(ctx, m, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
-		if !canClaimVMotionAction(latest, m) || !reflect.DeepEqual(vmotionActionNode(latest.Status.NodeMigration, n.Name), n) {
+		if !canClaimVMotionAction(latest, m) || !sameVMotionNodeProgress(vmotionActionNode(latest.Status.NodeMigration, n.Name), n) {
 			return false, errExecutionStopped
 		}
 		setVMotionIntervention(latest.Status.NodeMigration, "WorkerRecoveryDeadlineExceeded", metav1.Now())
@@ -304,6 +307,20 @@ func (r *VmwareCloudFoundationMigrationReconciler) expireHotWorkerRecovery(ctx c
 		r.Recorder.Eventf(m, nil, "Warning", "WorkerRecoveryDeadlineExceeded", "WorkerRecovery", "Hot worker %s requires recovery intervention", n.Name)
 	}
 	return err
+}
+
+func sameVMotionNodeProgress(a, b *migrationv1alpha1.NodeMigrationProgress) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := a.DeepCopy(), b.DeepCopy()
+	if ac.RecoveryStartedAt != nil && bc.RecoveryStartedAt != nil {
+		if !ac.RecoveryStartedAt.Time.UTC().Truncate(time.Microsecond).Equal(bc.RecoveryStartedAt.Time.UTC().Truncate(time.Microsecond)) {
+			return false
+		}
+		ac.RecoveryStartedAt, bc.RecoveryStartedAt = nil, nil
+	}
+	return reflect.DeepEqual(ac, bc)
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionReadOnlyBackend) error {
@@ -336,7 +353,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err != nil {
 		return err
 	}
-	if err := validateHotWorkerLease(n, node, lease); err != nil {
+	expectedRole := vmotionWorkerRole
+	if vmotionRoleForNode(m.Status.NodeMigration, n.Name) == m.Status.NodeMigration.ControlPlane {
+		expectedRole = vmotionControlPlaneRole
+	}
+	if err := validateHotNodeLease(n, expectedRole, node, lease); err != nil {
 		return err
 	}
 	if n.RecoveryLeaseUID == "" {
@@ -349,7 +370,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 			current.TargetInventoryPath = observed.InventoryPath
 		})
 	}
-	ready, err := hotWorkerRecovered(n, node, lease)
+	ready, err := hotNodeRecovered(n, expectedRole, node, lease)
 	if err != nil || !ready {
 		return err
 	}
@@ -363,7 +384,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err != nil {
 		return err
 	}
-	ready, err = hotWorkerRecovered(n, node, lease)
+	ready, err = hotNodeRecovered(n, expectedRole, node, lease)
 	if err != nil || !ready {
 		return err
 	}

@@ -59,6 +59,13 @@ spec:
           - --zap-log-level=1
         image: controller:latest
         name: manager
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: OPERATOR_DEPLOYMENT_NAME
+          value: vcf-migration-operator-controller-manager
         ports: []
         securityContext:
           allowPrivilegeEscalation: false

@@ -87,6 +87,10 @@ type VmwareCloudFoundationMigrationReconciler struct {
 	// VMotionBackend permits only observation here; action submission belongs to
 	// the later admitted workflow and is not enabled by providing this adapter.
 	VMotionBackend vsphere.VMotionReadOnlyBackend
+	// OperatorNamespace and OperatorDeploymentName identify this operator's
+	// Deployment for off-node availability checks before node disruption.
+	OperatorNamespace      string
+	OperatorDeploymentName string
 	// VMotionRecoveryCheck must verify claimant quiescence, outcome/inactivity, VM/Node identity,
 	// location/power, applicable health and live plan/inventory without mutations.
 	// It must honor its bounded context, including after internal waits.

@@ -1163,6 +1163,60 @@ func TestBuildVMotionPlanRejectsMissingOrAmbiguousVM(t *testing.T) {
 	}
 }
 
+func TestEffectiveVMotionNetwork(t *testing.T) {
+	tests := []struct {
+		name string
+		dc   string
+		net  string
+		want string
+	}{
+		{name: "bare network name", dc: "cidatacenter-1", net: "ci-vlan-1279", want: "/cidatacenter-1/network/ci-vlan-1279"},
+		{name: "already full inventory path", dc: "TargetDC", net: "/TargetDC/network/VM Network", want: "/TargetDC/network/VM Network"},
+		{name: "empty network", dc: "TargetDC", net: "", want: ""},
+		{name: "empty datacenter", dc: "", net: "ci-vlan-1279", want: "ci-vlan-1279"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := effectiveVMotionNetwork(tt.dc, tt.net); got != tt.want {
+				t.Fatalf("effectiveVMotionNetwork(%q, %q) = %q, want %q", tt.dc, tt.net, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildVMotionPlanNormalizesBareTargetNetwork(t *testing.T) {
+	migration := newVMotionPlanMigration()
+	migration.Spec.FailureDomains[0].Topology.Networks = []string{"ci-vlan-1279"}
+	sourceVC := configv1.VSpherePlatformVCenterSpec{Server: "source.example.com", Datacenters: []string{"SourceDC"}}
+	sourceFD := configv1.VSpherePlatformFailureDomainSpec{
+		Name: "source-fd", Server: "source.example.com",
+		Topology: configv1.VSpherePlatformTopology{Datacenter: "SourceDC", ComputeCluster: "/SourceDC/host/SourceCluster"},
+	}
+	mapping := []migrationv1alpha1.FailureDomainMapping{{Source: "source-fd", Destination: "target-fd"}}
+	owner := vsphere.VMotionManagedObjectReference{VCenter: "source.example.com", Datacenter: "SourceDC", Type: "ClusterComputeResource", Value: "domain-c1"}
+	identity := vmotionNodeIdentity{
+		node:     newVMotionPlanNode("worker-0", "worker", "vsphere://42010203-0405-0607-0809-0a0b0c0d0e0f", "node-uid-1", false),
+		role:     vmotionWorkerRole,
+		biosUUID: "42010203-0405-0607-0809-0a0b0c0d0e0f",
+	}
+	vm := vsphere.VMotionVM{
+		BIOSUUID: "42010203-0405-0607-0809-0a0b0c0d0e0f", InventoryPath: "/SourceDC/vm/worker-0",
+		NetworkAdapterCount: 1, ResourcePoolOwner: owner,
+		ResourcePoolRef: vsphere.VMotionManagedObjectReference{VCenter: "source.example.com", Datacenter: "SourceDC", Type: "ResourcePool", Value: "resgroup-1"},
+	}
+	status, err := buildVMotionPlan(migration, &sourceVC, "target.example.com", []configv1.VSpherePlatformFailureDomainSpec{sourceFD}, mapping, migration.Spec.FailureDomains, []vmotionNodeIdentity{identity}, vsphere.VMotionInventory{VMs: []vsphere.VMotionVM{vm}, SourceFailureDomainReferences: map[string]vsphere.VMotionManagedObjectReference{"source-fd": owner}})
+	if err != nil {
+		t.Fatalf("buildVMotionPlan: %v", err)
+	}
+	if got := status.Workers.Nodes[0].TargetNetwork; got != "/TargetDC/network/ci-vlan-1279" {
+		t.Fatalf("TargetNetwork = %q, want %q", got, "/TargetDC/network/ci-vlan-1279")
+	}
+	migration.Status.NodeMigration = status
+	if err := validateFrozenHotWorkerDestination(migration, &status.Workers.Nodes[0]); err != nil {
+		t.Fatalf("validateFrozenHotWorkerDestination: %v", err)
+	}
+}
+
 func newVMotionPlanNode(name, role, providerID, uid string, unschedulable bool) corev1.Node {
 	return corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
