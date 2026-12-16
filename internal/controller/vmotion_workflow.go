@@ -374,6 +374,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err != nil || !ready {
 		return err
 	}
+	if expectedRole == vmotionControlPlaneRole {
+		if err := r.checkControlPlaneHealth(ctx, m); err != nil {
+			return err
+		}
+	}
 	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
 		return r.expireHotWorkerRecovery(ctx, m, n)
 	}
@@ -384,9 +389,18 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	if err != nil {
 		return err
 	}
+	lease, err = r.KubeClient.CoordinationV1().Leases("kube-node-lease").Get(ctx, n.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
 	ready, err = hotNodeRecovered(n, expectedRole, node, lease)
 	if err != nil || !ready {
 		return err
+	}
+	if expectedRole == vmotionControlPlaneRole {
+		if err := r.checkControlPlaneHealth(ctx, m); err != nil {
+			return err
+		}
 	}
 	if time.Since(n.RecoveryStartedAt.Time) > vmotionActionTimeout {
 		return r.expireHotWorkerRecovery(ctx, m, n)

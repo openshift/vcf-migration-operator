@@ -60,6 +60,10 @@ var VSpherePodsSelectors = []PodSelector{
 		Namespace: ccmOperatorNamespace,
 		Labels:    map[string]string{"name": "cluster-cloud-controller-manager-operator"},
 	},
+	{
+		Namespace: ccmOperatorNamespace,
+		Labels:    map[string]string{"k8s-app": "cloud-manager-operator"},
+	},
 	// Machine API controller — 4.18–4.21
 	{
 		Namespace: MachineAPINamespace,

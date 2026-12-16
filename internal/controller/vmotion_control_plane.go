@@ -43,13 +43,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) canRunVMotionExecutionStages(
 func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus, state migrationv1alpha1.MigrationState) (ctrl.Result, error) {
 	log := klog.FromContext(ctx)
 	if migration.Status.SourceVCenter == "" && migration.Status.NodeMigration != nil && migration.Status.NodeMigration.FrozenPlan != nil {
-		sourceServer := migration.Status.NodeMigration.FrozenPlan.SourceVCenter
-		if r.ConfigClient != nil {
-			if infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx); err == nil {
-				if _, liveServer, err := vmotionSourceVCenter(migration, infra); err == nil && liveServer != "" {
-					sourceServer = liveServer
-				}
-			}
+		sourceServer, err := r.resolveLiveSourceVCenterServer(ctx, migration, false)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("resolving frozen source vCenter: %w", err)
 		}
 		if sourceServer != "" && !isConfiguredDestination(migration, sourceServer) {
 			if err := r.persistSourceVCenter(ctx, migration, sourceServer); err != nil {
@@ -118,7 +114,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 		// overwrite progress already persisted by VMotion action helpers.
 		if condType == migrationv1alpha1.ConditionWorkloadMigrated {
 			refreshed := &migrationv1alpha1.VmwareCloudFoundationMigration{}
-			if getErr := r.Get(ctx, client.ObjectKeyFromObject(migration), refreshed); getErr == nil {
+			if getErr := r.Get(ctx, client.ObjectKeyFromObject(migration), refreshed); getErr != nil {
+				log.Error(getErr, "failed to refresh VMotion progress before status update")
+			} else {
 				migration.Status.NodeMigration = refreshed.Status.NodeMigration
 				baseStatus.NodeMigration = refreshed.Status.NodeMigration.DeepCopy()
 			}
@@ -140,6 +138,18 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 	return ctrl.Result{}, nil
 }
 
+func allHotWorkersSucceeded(s *migrationv1alpha1.NodeMigrationStatus) bool {
+	if s == nil || s.Workers == nil {
+		return false
+	}
+	for _, n := range s.Workers.Nodes {
+		if n.State != migrationv1alpha1.NodeMigrationStateSucceeded {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) ensureVMotionWorkloadMigrated(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) (ctrl.Result, error) {
 	condType := migrationv1alpha1.ConditionWorkloadMigrated
 	backend := r.vmotionMutationBackend(m)
@@ -147,14 +157,16 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureVMotionWorkloadMigrated
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, fmt.Errorf("executing Hot VMotion: backend is not configured")
 	}
 
-	workerNext, err := nextHotWorker(m.Status.NodeMigration)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, err
-	}
-	if workerNext != nil {
-		util.SetCondition(m, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
-			fmt.Sprintf("Relocating worker node %s via Hot VMotion", workerNext.Name))
-		return r.reconcileHotWorkers(ctx, m, backend, r.OperatorNamespace, r.OperatorDeploymentName)
+	if !allHotWorkersSucceeded(m.Status.NodeMigration) {
+		workerNext, err := nextHotWorker(m.Status.NodeMigration)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, err
+		}
+		if workerNext != nil {
+			util.SetCondition(m, condType, metav1.ConditionFalse, migrationv1alpha1.ReasonProgressing,
+				fmt.Sprintf("Relocating worker node %s via Hot VMotion", workerNext.Name))
+			return r.reconcileHotWorkers(ctx, m, backend, r.OperatorNamespace, r.OperatorDeploymentName)
+		}
 	}
 
 	cpNext, err := nextHotControlPlane(m.Status.NodeMigration)
@@ -269,9 +281,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotControlPlane(ctx 
 		if !hasBoundHotWorkerRelocation(s, n) {
 			return wait, fmt.Errorf("reconciling Hot control plane: relocation success is not bound to active action")
 		}
-		if err := r.checkControlPlaneHealth(ctx, m); err != nil {
-			return wait, err
-		}
 		return wait, r.recoverHotWorker(ctx, m, n, backend)
 	}
 	if n.State == migrationv1alpha1.NodeMigrationStateMigrating || n.State == migrationv1alpha1.NodeMigrationStateWaitingForNode {
@@ -368,6 +377,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx c
 		if _, ok := expectedNodes[pod.Spec.NodeName]; !ok {
 			continue
 		}
+		if pod.Annotations[corev1.MirrorPodAnnotationKey] == "" {
+			continue
+		}
 		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && isPodReady(pod) {
 			readyEtcdByNode[pod.Spec.NodeName] = true
 		}
@@ -406,13 +418,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) ensureVMotionSourceCleaned(ct
 
 	// Ensure source vCenter identity is bound to the frozen source before cleanup.
 	if m.Status.SourceVCenter == "" {
-		sourceServer := m.Status.NodeMigration.FrozenPlan.SourceVCenter
-		if r.ConfigClient != nil {
-			if infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx); err == nil {
-				if _, liveServer, err := vmotionSourceVCenter(m, infra); err == nil && liveServer != "" {
-					sourceServer = liveServer
-				}
-			}
+		sourceServer, err := r.resolveLiveSourceVCenterServer(ctx, m, true)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, fmt.Errorf("resolving source vCenter for cleanup: %w", err)
 		}
 		if err := r.persistSourceVCenter(ctx, m, sourceServer); err != nil {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, fmt.Errorf("persisting source vCenter for cleanup: %w", err)
@@ -526,6 +534,31 @@ func vmotionRoleForNode(s *migrationv1alpha1.NodeMigrationStatus, nodeName strin
 		}
 	}
 	return nil
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) resolveLiveSourceVCenterServer(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, allowAbsent bool) (string, error) {
+	if m == nil || m.Status.NodeMigration == nil || m.Status.NodeMigration.FrozenPlan == nil {
+		return "", fmt.Errorf("resolving live source vCenter: frozen plan is missing")
+	}
+	frozenSource := m.Status.NodeMigration.FrozenPlan.SourceVCenter
+	if r.ConfigClient == nil {
+		return frozenSource, nil
+	}
+	infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx)
+	if err != nil {
+		return "", fmt.Errorf("reading Infrastructure for source vCenter: %w", err)
+	}
+	_, liveServer, err := vmotionSourceVCenter(m, infra)
+	if err != nil {
+		if allowAbsent && errors.Is(err, errVMotionSourceNotInInfrastructure) {
+			return frozenSource, nil
+		}
+		return "", err
+	}
+	if liveServer != "" {
+		return liveServer, nil
+	}
+	return frozenSource, nil
 }
 
 func sameVMotionRoleStates(a, b *migrationv1alpha1.NodeMigrationStatus) bool {

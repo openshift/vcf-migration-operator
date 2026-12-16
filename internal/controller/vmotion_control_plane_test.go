@@ -626,3 +626,123 @@ func TestVMotionWorkflowAdvancesToWorkloadMigratedWhenAllNodesComplete(t *testin
 		t.Fatalf("WorkloadMigrated = %+v, want True", cond)
 	}
 }
+
+func TestEnsureVMotionWorkloadMigratedDispatchesControlPlaneWhenInFlight(t *testing.T) {
+	r, m, backend := newHotControlPlaneFixture(t)
+	r.VMotionBackend = backend
+
+	// Pass 1: all workers Succeeded, cp-0 Pending -> transitions cp-0 to Preparing.
+	if _, err := r.ensureVMotionWorkloadMigrated(context.Background(), m); err != nil {
+		t.Fatalf("pass 1 ensureVMotionWorkloadMigrated: %v", err)
+	}
+	m = readExecution(t, r, m)
+	if m.Status.NodeMigration.ControlPlane.Nodes[0].State != migrationv1alpha1.NodeMigrationStatePreparing {
+		t.Fatalf("cp-0 state after pass 1 = %q, want Preparing", m.Status.NodeMigration.ControlPlane.Nodes[0].State)
+	}
+
+	// Pass 2: cp-0 is Preparing (in-flight). Must dispatch control plane instead of deadlocking in nextHotWorker.
+	if _, err := r.ensureVMotionWorkloadMigrated(context.Background(), m); err != nil {
+		t.Fatalf("pass 2 ensureVMotionWorkloadMigrated with cp-0 Preparing: %v", err)
+	}
+	m = readExecution(t, r, m)
+	if m.Status.NodeMigration.ControlPlane.Nodes[0].State != migrationv1alpha1.NodeMigrationStateMigrating {
+		t.Fatalf("cp-0 state after pass 2 = %q, want Migrating", m.Status.NodeMigration.ControlPlane.Nodes[0].State)
+	}
+}
+
+func TestHotControlPlaneRecoveryStartsAndExpiresWhenHealthFails(t *testing.T) {
+	r, m, backend := newHotControlPlaneFixture(t)
+	now := metav1.Now()
+	m.Status.NodeMigration.ActiveAction = &migrationv1alpha1.NodeMigrationAction{
+		ExecutionID:      m.Status.NodeMigration.ExecutionID,
+		ActionID:         "act-cp-0",
+		NodeName:         "cp-0",
+		NodeUID:          m.Status.NodeMigration.ControlPlane.Nodes[0].NodeUID,
+		VMBIOSUUID:       m.Status.NodeMigration.ControlPlane.Nodes[0].VMBIOSUUID,
+		OwnerVCenter:     m.Status.NodeMigration.FrozenPlan.SourceVCenter,
+		Kind:             migrationv1alpha1.NodeMigrationActionRelocateVM,
+		ObservationState: migrationv1alpha1.NodeMigrationObservationSucceeded,
+	}
+	m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStateMigrating
+	m.Status.NodeMigration.ControlPlane.Nodes[0].RelocationOutcome = &migrationv1alpha1.NodeMigrationOperationOutcome{
+		ActionID:    "act-cp-0",
+		Kind:        migrationv1alpha1.NodeMigrationActionRelocateVM,
+		State:       migrationv1alpha1.NodeMigrationOutcomeSucceeded,
+		CompletedAt: &now,
+	}
+	if err := r.Status().Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	m = readExecution(t, r, m)
+
+	// Break etcd health on cp-2 before recovery begins.
+	pod, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Get(context.Background(), "etcd-cp-2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if _, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: must establish RecoveryStartedAt despite unhealthy etcd.
+	if _, err := r.reconcileHotControlPlane(context.Background(), m, backend, r.OperatorNamespace, r.OperatorDeploymentName); err != nil {
+		t.Fatalf("pass 1 recover with unhealthy etcd: %v", err)
+	}
+	m = readExecution(t, r, m)
+	if m.Status.NodeMigration.ControlPlane.Nodes[0].RecoveryStartedAt == nil {
+		t.Fatal("RecoveryStartedAt was not set when control-plane health failed")
+	}
+
+	// Advance deadline past vmotionActionTimeout: must expire into Intervention despite unhealthy etcd.
+	past := metav1.NewMicroTime(time.Now().Add(-vmotionActionTimeout - time.Second))
+	m.Status.NodeMigration.ControlPlane.Nodes[0].RecoveryStartedAt = &past
+	if err := r.Status().Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	m = readExecution(t, r, m)
+	if _, err := r.reconcileHotControlPlane(context.Background(), m, backend, r.OperatorNamespace, r.OperatorDeploymentName); err != nil {
+		t.Fatalf("pass 2 expire with unhealthy etcd: %v", err)
+	}
+	m = readExecution(t, r, m)
+	if m.Status.NodeMigration.Intervention == nil {
+		t.Fatal("control-plane recovery did not expire into Intervention when health stayed degraded")
+	}
+}
+
+func TestCheckControlPlaneHealthIgnoresNonMirrorEtcdPods(t *testing.T) {
+	r, m, _ := newHotControlPlaneFixture(t)
+	pod, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Get(context.Background(), "etcd-cp-2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(pod.Annotations, corev1.MirrorPodAnnotationKey)
+	if _, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.checkControlPlaneHealth(context.Background(), m); err == nil || !strings.Contains(err.Error(), "etcd") {
+		t.Fatalf("checkControlPlaneHealth with non-mirror etcd pod = %v, want etcd health error", err)
+	}
+}
+
+func TestVMotionSourceLookupErrorsPropagateInsteadOfFallingBack(t *testing.T) {
+	r, m, _ := newHotControlPlaneFixture(t)
+	// Point Infrastructure at a different datacenter for the same source server (validation error, not absent).
+	infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	infra.Spec.PlatformSpec.VSphere.VCenters[0].Datacenters = []string{"WrongDC"}
+	if _, err := r.ConfigClient.ConfigV1().Infrastructures().Update(context.Background(), infra, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.resolveVMotionSessionParams(context.Background(), m, cleanupTestSource, ""); err == nil || !strings.Contains(err.Error(), "datacenter changed") {
+		t.Fatalf("resolveVMotionSessionParams with drifted source DC = %v, want datacenter changed error", err)
+	}
+
+	m.Status.SourceVCenter = ""
+	if _, err := r.runVMotionPipeline(context.Background(), m, *m.Status.DeepCopy(), migrationv1alpha1.MigrationStateRunning); err == nil || !strings.Contains(err.Error(), "datacenter changed") {
+		t.Fatalf("runVMotionPipeline with drifted source DC = %v, want datacenter changed error", err)
+	}
+}

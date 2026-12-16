@@ -61,7 +61,7 @@ func (b *vmotionBackend) session(ctx context.Context, vc, dc string) (*Session, 
 		// Resolver errors may contain credentials; do not propagate them to status.
 		return nil, Params{}, fmt.Errorf("resolving VMotion credentials: resolver failed")
 	}
-	if SanitizeServer(p.Server) != SanitizeServer(vc) || p.Datacenter == "" || (dc != "" && p.Datacenter != dc) {
+	if !strings.EqualFold(SanitizeServer(p.Server), SanitizeServer(vc)) || p.Datacenter == "" || (dc != "" && p.Datacenter != dc) {
 		return nil, Params{}, fmt.Errorf("resolving VMotion session: scope mismatch")
 	}
 	s, err := GetOrCreate(ctx, p)

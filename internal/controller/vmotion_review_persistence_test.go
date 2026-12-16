@@ -159,3 +159,51 @@ func TestHotWorkerRecoveryExpiresAcrossObservations(t *testing.T) {
 		})
 	}
 }
+
+func TestHotWorkerRecoveryReReadsLeaseAfterRestoreScheduling(t *testing.T) {
+	ctx := context.Background()
+	r, m, backend := newHotRecoveryFixture(t)
+	for range 2 {
+		if err := r.recoverHotWorker(ctx, m, &m.Status.NodeMigration.Workers.Nodes[0], backend); err != nil {
+			t.Fatal(err)
+		}
+		m = readExecution(t, r, m)
+	}
+	n := &m.Status.NodeMigration.Workers.Nodes[0]
+	lease, err := r.KubeClient.CoordinationV1().Leases("kube-node-lease").Get(ctx, n.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renew := metav1.NewMicroTime(time.Now().Add(time.Second))
+	lease.Spec.RenewTime = &renew
+	if _, err := r.KubeClient.CoordinationV1().Leases("kube-node-lease").Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace Lease UID right after RestoreReadyScheduling updates the node.
+	// Use a "get" reactor on leases (which fires after the update) and modify
+	// the tracker directly to avoid re-entering client-go's non-reentrant Fake lock.
+	k := r.KubeClient.(*fakekube.Clientset)
+	updatedNode := false
+	k.PrependReactor("update", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		updatedNode = true
+		return false, nil, nil
+	})
+	k.PrependReactor("get", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if !updatedNode {
+			return false, nil, nil
+		}
+		replacedLease := lease.DeepCopy()
+		replacedLease.UID = "replaced-lease-uid"
+		return true, replacedLease, nil
+	})
+
+	err = r.recoverHotWorker(ctx, m, n, backend)
+	if err == nil {
+		got := readExecution(t, r, m)
+		if got.Status.NodeMigration.Workers.Nodes[0].State == migrationv1alpha1.NodeMigrationStateSucceeded {
+			t.Fatal("recoverHotWorker recorded Succeeded after Lease was replaced during RestoreReadyScheduling")
+		}
+		t.Fatal("recoverHotWorker returned nil error after Lease UID changed")
+	}
+}

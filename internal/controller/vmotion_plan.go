@@ -37,6 +37,8 @@ const (
 	vmotionPlanSteadyStateRequeue = 5 * time.Minute
 )
 
+var errVMotionSourceNotInInfrastructure = fmt.Errorf("no Infrastructure entry matches the frozen source")
+
 func hasVMotionSelection(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
 	return migration.Spec.NodeMigration != nil &&
 		(migration.Spec.NodeMigration.Workers.Type == migrationv1alpha1.NodeMigrationTypeVMotion ||
@@ -433,7 +435,7 @@ func vmotionSourceVCenter(migration *migrationv1alpha1.VmwareCloudFoundationMigr
 		selected = &vsphereSpec.VCenters[i]
 	}
 	if selected == nil {
-		return nil, "", fmt.Errorf("resolving source vCenter %q for VMotion: no Infrastructure entry matches the frozen source", server)
+		return nil, "", fmt.Errorf("resolving source vCenter %q for VMotion: %w", server, errVMotionSourceNotInInfrastructure)
 	}
 	if selected.Server == "" {
 		return nil, "", fmt.Errorf("validating source vCenter: server must not be empty")

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
@@ -315,6 +316,20 @@ func TestVMotionMutationRedirectIsNotFollowed(t *testing.T) {
 	})
 	if err == nil || requests.Load() != 1 {
 		t.Fatalf("ShutdownGuest: requests %d, error %v; want one rejected redirect", requests.Load(), err)
+	}
+}
+
+func TestVMotionSessionAcceptsCaseInsensitiveServerMatch(t *testing.T) {
+	b := &vmotionBackend{
+		resolve: func(context.Context, string, string) (Params, error) {
+			return Params{Server: "Source.Example.Com:1", Datacenter: "SourceDC"}, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := b.session(ctx, "source.example.com:1", "SourceDC")
+	if err == nil || strings.Contains(err.Error(), "scope mismatch") {
+		t.Fatalf("session with different hostname casing returned %v, want connection error instead of scope mismatch", err)
 	}
 }
 

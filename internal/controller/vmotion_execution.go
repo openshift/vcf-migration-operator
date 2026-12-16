@@ -503,13 +503,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) resolveVMotionSessionParams(c
 		} else if targetDC != plan.SourceDatacenter {
 			return vsphere.Params{}, fmt.Errorf("resolving VMotion session for %q: datacenter %q does not match frozen source datacenter %q", server, dc, plan.SourceDatacenter)
 		}
-		credServer := plan.SourceVCenter
-		if r.ConfigClient != nil {
-			if infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx); err == nil {
-				if _, liveServer, err := vmotionSourceVCenter(m, infra); err == nil && liveServer != "" {
-					credServer = liveServer
-				}
-			}
+		credServer, err := r.resolveLiveSourceVCenterServer(ctx, m, true)
+		if err != nil {
+			return vsphere.Params{}, fmt.Errorf("resolving source VMotion server for %q: %w", plan.SourceVCenter, err)
 		}
 		username, password, err := openshift.NewSecretManager(r.KubeClient).GetCredentials(ctx, credServer)
 		if err != nil {
