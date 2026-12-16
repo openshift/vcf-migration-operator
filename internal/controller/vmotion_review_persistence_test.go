@@ -199,11 +199,11 @@ func TestHotWorkerRecoveryReReadsLeaseAfterRestoreScheduling(t *testing.T) {
 	})
 
 	err = r.recoverHotWorker(ctx, m, n, backend)
+	got := readExecution(t, r, m)
+	if got.Status.NodeMigration.Workers.Nodes[0].State == migrationv1alpha1.NodeMigrationStateSucceeded {
+		t.Fatal("recoverHotWorker recorded Succeeded after Lease was replaced during RestoreReadyScheduling")
+	}
 	if err == nil {
-		got := readExecution(t, r, m)
-		if got.Status.NodeMigration.Workers.Nodes[0].State == migrationv1alpha1.NodeMigrationStateSucceeded {
-			t.Fatal("recoverHotWorker recorded Succeeded after Lease was replaced during RestoreReadyScheduling")
-		}
 		t.Fatal("recoverHotWorker returned nil error after Lease UID changed")
 	}
 }

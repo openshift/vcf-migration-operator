@@ -593,6 +593,23 @@ func TestVMotionSourceCleanupGuardsRequireAllNodesVerifiedOnDestination(t *testi
 		t.Fatalf("validateVMotionCleanupGuards when all nodes verified on destination: %v", err)
 	}
 
+	// Returning a VM on a different datastore for one Succeeded node must block cleanup.
+	matchedInspect := backend.inspect
+	backend.inspect = func(ctx context.Context, server, dc, uuid string) (vsphere.VMotionVM, error) {
+		vm, err := matchedInspect(ctx, server, dc, uuid)
+		if err != nil {
+			return vm, err
+		}
+		if strings.EqualFold(uuid, executionTestBIOSUUID) && sameVMotionVCenter(server, executionTestTargetVC) {
+			vm.DatastorePaths = []string{"/TargetDC/datastore/other-ds"}
+		}
+		return vm, nil
+	}
+	if err := r.validateVMotionCleanupGuards(context.Background(), m, backend); err == nil || !strings.Contains(err.Error(), "placement") {
+		t.Fatalf("validateVMotionCleanupGuards with datastore mismatch = %v, want placement error", err)
+	}
+	backend.inspect = matchedInspect
+
 	// Adding an intervention must block cleanup.
 	m.Status.NodeMigration.Intervention = &migrationv1alpha1.NodeMigrationIntervention{Reason: "needs review"}
 	if err := r.validateVMotionCleanupGuards(context.Background(), m, backend); err == nil || !strings.Contains(err.Error(), "intervention") {
