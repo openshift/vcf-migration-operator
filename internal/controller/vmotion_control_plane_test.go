@@ -763,3 +763,176 @@ func TestVMotionSourceLookupErrorsPropagateInsteadOfFallingBack(t *testing.T) {
 		t.Fatalf("runVMotionPipeline with drifted source DC = %v, want datacenter changed error", err)
 	}
 }
+
+func TestHotAdmissionTransientWaitsReportRetryingReason(t *testing.T) {
+	setupRunningPipeline := func(t *testing.T) (*VmwareCloudFoundationMigrationReconciler, *migrationv1alpha1.VmwareCloudFoundationMigration) {
+		t.Helper()
+		r, m, backend := newHotControlPlaneFixture(t)
+		r.VMotionBackend = backend
+		m.Status.Conditions = append(m.Status.Conditions,
+			metav1.Condition{Type: migrationv1alpha1.ConditionInfrastructurePrepared, Status: metav1.ConditionTrue, ObservedGeneration: m.Generation, Reason: migrationv1alpha1.ReasonCompleted, Message: "frozen"},
+			metav1.Condition{Type: migrationv1alpha1.ConditionStoragePlanned, Status: metav1.ConditionTrue, ObservedGeneration: m.Generation, Reason: migrationv1alpha1.ReasonCompleted, Message: "planned"},
+			metav1.Condition{Type: migrationv1alpha1.ConditionDestinationInitialized, Status: metav1.ConditionTrue, ObservedGeneration: m.Generation, Reason: migrationv1alpha1.ReasonCompleted, Message: "init"},
+		)
+		if err := r.Status().Update(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		return r, readExecution(t, r, m)
+	}
+
+	cases := []struct {
+		name          string
+		mutate        func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler)
+		wantTransient bool
+		wantReason    string
+		wantSubstr    string
+	}{
+		{
+			name: "progressing cluster operator is transient and includes operator name",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				consoleCO := &configv1.ClusterOperator{
+					ObjectMeta: metav1.ObjectMeta{Name: "console"},
+					Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
+						{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
+						{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
+						{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
+					}},
+				}
+				if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), consoleCO, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: true,
+			wantReason:    migrationv1alpha1.ReasonRetrying,
+			wantSubstr:    "console",
+		},
+		{
+			name: "non-converged MachineConfigPool is transient and includes pool name",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				workerPool, err := r.MachineConfigClient.MachineconfigurationV1().MachineConfigPools().Get(context.Background(), "worker", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				workerPool.Status.UpdatedMachineCount = 0
+				workerPool.Status.Conditions = []mcfgv1.MachineConfigPoolCondition{
+					{Type: mcfgv1.MachineConfigPoolUpdated, Status: corev1.ConditionFalse},
+					{Type: mcfgv1.MachineConfigPoolUpdating, Status: corev1.ConditionTrue},
+				}
+				if _, err := r.MachineConfigClient.MachineconfigurationV1().MachineConfigPools().UpdateStatus(context.Background(), workerPool, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: true,
+			wantReason:    migrationv1alpha1.ReasonRetrying,
+			wantSubstr:    "worker",
+		},
+		{
+			name: "node temporarily not Ready during MCO reboot is transient",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				node, err := r.KubeClient.CoreV1().Nodes().Get(context.Background(), "cp-0", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+				if _, err := r.KubeClient.CoreV1().Nodes().UpdateStatus(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: true,
+			wantReason:    migrationv1alpha1.ReasonRetrying,
+			wantSubstr:    "cp-0",
+		},
+		{
+			name: "node role drift remains permanent Failed",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				node, err := r.KubeClient.CoreV1().Nodes().Get(context.Background(), executionTestNode, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
+				if _, err := r.KubeClient.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: false,
+			wantReason:    migrationv1alpha1.ReasonFailed,
+			wantSubstr:    "role changed",
+		},
+		{
+			name: "unhealthy required operator is transient",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				co, err := r.ConfigClient.ConfigV1().ClusterOperators().Get(context.Background(), "etcd", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				co.Status.Conditions[2].Status = configv1.ConditionTrue // Degraded=True
+				if _, err := r.ConfigClient.ConfigV1().ClusterOperators().UpdateStatus(context.Background(), co, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: true,
+			wantReason:    migrationv1alpha1.ReasonRetrying,
+			wantSubstr:    "etcd",
+		},
+		{
+			name: "missing off-node replica disruption allowance is transient",
+			mutate: func(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+				t.Helper()
+				pdb, err := r.KubeClient.PolicyV1().PodDisruptionBudgets("operator-ns").Get(context.Background(), "operator-deployment-availability", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pdb.Status.DisruptionsAllowed = 0
+				if _, err := r.KubeClient.PolicyV1().PodDisruptionBudgets("operator-ns").UpdateStatus(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantTransient: true,
+			wantReason:    migrationv1alpha1.ReasonRetrying,
+			wantSubstr:    "disruption allowance",
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			r, m := setupRunningPipeline(t)
+			tt.mutate(t, r)
+			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
+			if err == nil {
+				t.Fatal("Reconcile succeeded, want admission error")
+			}
+			if isTransientError(err) != tt.wantTransient {
+				t.Fatalf("isTransientError(%v) = %t, want %t", err, isTransientError(err), tt.wantTransient)
+			}
+			got := readExecution(t, r, m)
+			cond := apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionWorkloadMigrated)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tt.wantReason {
+				t.Fatalf("WorkloadMigrated = %+v, want False/%s", cond, tt.wantReason)
+			}
+			if !strings.Contains(cond.Message, tt.wantSubstr) {
+				t.Fatalf("WorkloadMigrated message = %q, want substring %q", cond.Message, tt.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestCheckControlPlaneHealthUnreadyEtcdPodIsTransient(t *testing.T) {
+	r, m, _ := newHotControlPlaneFixture(t)
+	pod, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Get(context.Background(), "etcd-cp-2", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if _, err := r.KubeClient.CoreV1().Pods("openshift-etcd").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	err = r.checkControlPlaneHealth(context.Background(), m)
+	if err == nil || !isTransientError(err) {
+		t.Fatalf("checkControlPlaneHealth with unready etcd pod = %v, want transient error", err)
+	}
+}

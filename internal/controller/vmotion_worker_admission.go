@@ -48,32 +48,32 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerCluster(ctx con
 	}
 	manager := openshift.NewOperatorManager(r.ConfigClient)
 	for _, name := range []string{"etcd", "kube-apiserver", "kube-controller-manager", "machine-config"} {
-		healthy, _, err := manager.IsOperatorHealthy(ctx, name)
+		healthy, msg, err := manager.IsOperatorHealthy(ctx, name)
 		if err != nil {
 			return err
 		}
 		if !healthy {
-			return fmt.Errorf("admitting Hot worker: required operator %s is unhealthy", name)
+			return newTransientError(fmt.Errorf("admitting Hot worker: required operator %s is unhealthy (%s)", name, msg))
 		}
 	}
-	stable, _, err := manager.CheckAllOperatorsStable(ctx)
+	stable, summary, err := manager.CheckAllOperatorsStable(ctx)
 	if err != nil {
 		return err
 	}
 	if !stable {
-		return fmt.Errorf("admitting Hot worker: cluster operators are not stable")
+		return newTransientError(fmt.Errorf("admitting Hot worker: cluster operators are not stable (%s)", formatOperatorStabilityBlockers(summary)))
 	}
 	for _, name := range []string{"master", "worker"} {
 		if _, err := r.MachineConfigClient.MachineconfigurationV1().MachineConfigPools().Get(ctx, name, metav1.GetOptions{}); err != nil {
 			return fmt.Errorf("checking required MachineConfigPool %s: %w", name, err)
 		}
 	}
-	converged, _, err := openshift.NewMachineConfigPoolManager(r.MachineConfigClient).CheckPoolsConverged(ctx)
+	converged, poolSummary, err := openshift.NewMachineConfigPoolManager(r.MachineConfigClient).CheckPoolsConverged(ctx)
 	if err != nil {
 		return err
 	}
 	if !converged {
-		return fmt.Errorf("admitting Hot worker: MachineConfigPools are not converged")
+		return newTransientError(fmt.Errorf("admitting Hot worker: MachineConfigPools are not converged (%s)", formatPoolConvergenceBlockers(poolSummary)))
 	}
 	if err := checkInterferingRolloutResources(ctx, r.DynamicClient); err != nil {
 		return err
@@ -96,7 +96,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerPlacement(ctx c
 		return err
 	}
 	if !available {
-		return fmt.Errorf("admitting Hot worker: healthy off-node operator replica or disruption allowance is missing")
+		return newTransientError(fmt.Errorf("admitting Hot worker: healthy off-node operator replica or disruption allowance is missing"))
 	}
 	s := m.Status.NodeMigration
 	source, err := backend.InspectVM(ctx, s.FrozenPlan.SourceVCenter, s.FrozenPlan.SourceDatacenter, n.VMBIOSUUID)
@@ -174,8 +174,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) validateHotWorkerIdentities(c
 				expectedRole = vmotionWorkerRole
 			}
 		}
-		if role != expectedRole || !hotWorkerNodeReady(node) {
-			return fmt.Errorf("admitting Hot worker: Node role changed or Node is not Ready")
+		if role != expectedRole {
+			return fmt.Errorf("admitting Hot worker: Node %q role changed", node.Name)
+		}
+		if !hotWorkerNodeReady(node) {
+			return newTransientError(fmt.Errorf("admitting Hot worker: Node %q is not Ready", node.Name))
 		}
 		if err := validateFrozenHotWorkerDestination(m, frozen); err != nil {
 			return err
@@ -317,14 +320,39 @@ func (r *VmwareCloudFoundationMigrationReconciler) validateHotWorkerPreparation(
 		}
 	}
 	if ready < mcoCount {
-		return fmt.Errorf("admitting Hot worker: replacement MCO consumers are not Ready")
+		return newTransientError(fmt.Errorf("admitting Hot worker: replacement MCO consumers are not Ready"))
 	}
 	status, err := openshift.NewPodManager(r.KubeClient).CheckVSpherePodsReady(ctx)
 	if err != nil {
 		return err
 	}
 	if !status.AllReady {
-		return fmt.Errorf("admitting Hot worker: required consumers are not Ready: %s", status.NotReadyReason)
+		return newTransientError(fmt.Errorf("admitting Hot worker: required consumers are not Ready: %s", status.NotReadyReason))
 	}
 	return nil
+}
+
+func formatOperatorStabilityBlockers(summary openshift.OperatorStabilitySummary) string {
+	var parts []string
+	if len(summary.UnavailableOperators) > 0 {
+		parts = append(parts, fmt.Sprintf("unavailable=%s", strings.Join(summary.UnavailableOperators, ", ")))
+	}
+	if len(summary.ProgressingOperators) > 0 {
+		parts = append(parts, fmt.Sprintf("progressing=%s", strings.Join(summary.ProgressingOperators, ", ")))
+	}
+	if len(summary.DegradedOperators) > 0 {
+		parts = append(parts, fmt.Sprintf("degraded=%s", strings.Join(summary.DegradedOperators, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatPoolConvergenceBlockers(summary openshift.PoolConvergenceSummary) string {
+	var parts []string
+	if len(summary.NotUpdatedPools) > 0 {
+		parts = append(parts, fmt.Sprintf("not updated=%s", strings.Join(summary.NotUpdatedPools, ", ")))
+	}
+	if len(summary.DegradedPools) > 0 {
+		parts = append(parts, fmt.Sprintf("degraded=%s", strings.Join(summary.DegradedPools, ", ")))
+	}
+	return strings.Join(parts, "; ")
 }

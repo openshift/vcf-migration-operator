@@ -336,6 +336,10 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotControlPlane(ctx c
 // checkControlPlaneHealth verifies all three frozen control-plane nodes are
 // Ready, all three etcd static pods are Running and Ready on those exact nodes,
 // and core control-plane ClusterOperators are healthy (Available && !Degraded).
+// Hot VMotion control-plane relocation intentionally supports only standard HA
+// clusters with three dedicated control-plane nodes (enforced by
+// validateVMotionNodeRoles during planning); SingleReplica, DualReplica,
+// compact, and External topologies are out of scope.
 func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
 	s := m.Status.NodeMigration
 	if s == nil || s.ControlPlane == nil || len(s.ControlPlane.Nodes) != 3 {
@@ -358,8 +362,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx c
 		if !ok {
 			continue
 		}
-		if node.UID != frozen.NodeUID || node.Spec.ProviderID != frozen.ProviderID || !hotWorkerNodeReady(node) {
-			return fmt.Errorf("checking control-plane health: node %q is not Ready or identity drifted", node.Name)
+		if node.UID != frozen.NodeUID || node.Spec.ProviderID != frozen.ProviderID {
+			return fmt.Errorf("checking control-plane health: node %q identity drifted", node.Name)
+		}
+		if !hotWorkerNodeReady(node) {
+			return newTransientError(fmt.Errorf("checking control-plane health: node %q is not Ready", node.Name))
 		}
 		readyCP++
 	}
@@ -385,7 +392,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx c
 		}
 	}
 	if len(readyEtcdByNode) != 3 {
-		return fmt.Errorf("checking control-plane health: only %d of 3 etcd pods are Ready on planned control-plane nodes", len(readyEtcdByNode))
+		return newTransientError(fmt.Errorf("checking control-plane health: only %d of 3 etcd pods are Ready on planned control-plane nodes", len(readyEtcdByNode)))
 	}
 
 	opMgr := openshift.NewOperatorManager(r.ConfigClient)
@@ -395,7 +402,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx c
 			return fmt.Errorf("checking control-plane health: operator %s: %w", name, err)
 		}
 		if !healthy {
-			return fmt.Errorf("checking control-plane health: operator %s is unhealthy: %s", name, msg)
+			return newTransientError(fmt.Errorf("checking control-plane health: operator %s is unhealthy: %s", name, msg))
 		}
 	}
 	return nil
