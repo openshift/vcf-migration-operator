@@ -146,6 +146,26 @@ func TestVMotionExactPlacementPath(t *testing.T) {
 	}
 }
 
+func TestRelocationPrivilegeForPowerState(t *testing.T) {
+	for _, tt := range []struct {
+		state types.VirtualMachinePowerState
+		want  string
+	}{
+		{types.VirtualMachinePowerStatePoweredOn, "Resource.HotMigrate"},
+		{types.VirtualMachinePowerStatePoweredOff, "Resource.ColdMigrate"},
+	} {
+		t.Run(string(tt.state), func(t *testing.T) {
+			got, err := relocationPrivilegeForPowerState(string(tt.state))
+			if err != nil || got != tt.want {
+				t.Fatalf("relocationPrivilegeForPowerState(%q) = %q, %v; want %q", tt.state, got, err, tt.want)
+			}
+		})
+	}
+	if _, err := relocationPrivilegeForPowerState(string(types.VirtualMachinePowerStateSuspended)); err == nil {
+		t.Fatal("relocationPrivilegeForPowerState accepted suspended VM")
+	}
+}
+
 func TestVMotionUniqueVMInspection(t *testing.T) {
 	simulator.Test(func(ctx context.Context, client *vim25.Client) {
 		s := newTestSession(ctx, t, client)

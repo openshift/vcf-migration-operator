@@ -1,6 +1,13 @@
 # Hot worker orchestration (PR 6)
 
-Target qualification range: OCP 4.20–5.1. The private controller entry point is
+Target qualification range: OCP 4.20–5.1. Hot VMotion supports only standard HA
+clusters: three dedicated control-plane nodes plus workers (enforced at
+planning by `validateVMotionNodeRoles`). SingleReplica (SNO), DualReplica
+compact, and External `ControlPlaneTopology` values are out of scope; the
+operator is therefore deployed with `replicas: 2`, required hostname
+anti-affinity, and a `minAvailable: 1` PDB as mandated by the
+[first-release design](../plans/upi-cross-vcenter-vmotion-design.md) §10.
+The private controller entry point is
 `reconcileHotWorkers(ctx, migration, backend, operatorNamespace, deploymentName)`.
 It accepts the combined native backend contract and the actual installed operator
 identity. Missing dependencies/identity block admission; there is no permissive

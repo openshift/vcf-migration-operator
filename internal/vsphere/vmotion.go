@@ -342,6 +342,21 @@ func verifiedVMotionThumbprint(ctx context.Context, target *Session, insecure bo
 	return soap.ThumbprintSHA256(certificates[0]), nil
 }
 
+// relocationPrivilegeForPowerState maps the source VM power state to the single
+// vSphere relocation privilege the migration needs: HotMigrate for a powered-on
+// VM, ColdMigrate for a powered-off one. Cold VMotion boot privileges are a
+// separate CI setup concern, not checked here.
+func relocationPrivilegeForPowerState(powerState string) (string, error) {
+	switch powerState {
+	case string(types.VirtualMachinePowerStatePoweredOn):
+		return "Resource.HotMigrate", nil
+	case string(types.VirtualMachinePowerStatePoweredOff):
+		return "Resource.ColdMigrate", nil
+	default:
+		return "", fmt.Errorf("preparing relocation: unsupported VM power state")
+	}
+}
+
 func (b *vmotionBackend) relocation(ctx context.Context, vc, dc, uuid string, placement VMotionPlacement) (*Session, *object.VirtualMachine, types.VirtualMachineRelocateSpec, error) {
 	var spec types.VirtualMachineRelocateSpec
 	s, _, err := b.session(ctx, vc, dc)
@@ -352,15 +367,11 @@ func (b *vmotionBackend) relocation(ctx context.Context, vc, dc, uuid string, pl
 	if err != nil {
 		return nil, nil, spec, err
 	}
-	privileges := []string{"Resource.ColdMigrate"}
-	switch identity.PowerState {
-	case string(types.VirtualMachinePowerStatePoweredOn):
-		privileges = append(privileges, "Resource.HotMigrate")
-	case string(types.VirtualMachinePowerStatePoweredOff):
-	default:
-		return nil, nil, spec, fmt.Errorf("preparing relocation: unsupported VM power state")
+	privilege, err := relocationPrivilegeForPowerState(identity.PowerState)
+	if err != nil {
+		return nil, nil, spec, err
 	}
-	if err := requireVMotionPrivileges(ctx, s, vm.Reference(), privileges...); err != nil {
+	if err := requireVMotionPrivileges(ctx, s, vm.Reference(), privilege); err != nil {
 		return nil, nil, spec, err
 	}
 	target, p, err := b.session(ctx, placement.VCenter, placement.Datacenter)

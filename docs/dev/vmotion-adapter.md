@@ -45,7 +45,7 @@ avoid exposing secrets or unbounded SDK output.
 Checks and relocation share the same specification builder and source/destination
 authorization checks:
 
-- source VM: `Resource.ColdMigrate`, additionally `Resource.HotMigrate` when on;
+- source VM: `Resource.HotMigrate` when powered on, `Resource.ColdMigrate` when powered off;
 - destination pool: `Resource.AssignVMToPool`;
 - destination datastore: `Datastore.AllocateSpace`;
 - destination network: `Network.Assign`;
@@ -64,6 +64,10 @@ still establish all rights needed by its chosen sequence before disruption.
 - Power-on uses `PowerOnVM_Task` with no host override, only for a powered-off VM.
   Suspended VM resume is rejected. This API has deprecated vCenter usage;
   selected release/DRS behavior must be qualified before enabling Cold migration.
+  shortcut: the CI vCenter role must grant the Cold-migration boot privileges
+  (`VirtualMachine.Interact.PowerOff`/`PowerOn`, `Resource.ColdMigrate`) before
+  Cold VMotion (PR 8) can run in the e2e job; add them to the CI vCenter role
+  setup when that work starts.
 - Relocation submits the frozen specification once.
 - A dedicated SOAP service client shares authentication cookies and the existing
   verified transport, but bypasses higher-level SDK retry wrappers. Its transport
