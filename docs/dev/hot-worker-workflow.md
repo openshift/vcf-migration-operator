@@ -39,12 +39,17 @@ enable VM relocation.
 - Persist Preparing before disruption; preserve frozen original scheduling state.
   Cordon with execution ownership, then use UID-preconditioned policy/v1 eviction.
   Respect PDB refusal, unmanaged-pod blockers and pod termination waits.
-- On pre-claim admission failure after Preparing, persist Aborting before
-  restoring scheduling. Resume Aborting without admission or re-cordon; retry
-  only restoration/status persistence, then stop at Failed. Preserve pre-existing
-  or externally owned cordons. No automatic retry/reset: repair admission and
-  explicitly recover/replan; a new execution is valid only if live topology still
-  satisfies planning (previously moved Nodes may require manual recovery).
+- On transient pre-claim admission failure after Preparing (e.g., an operator
+  briefly reporting Progressing while pods reschedule after drain), retry
+  admission in Preparing and retain the execution-owned cordon up to the
+  Preparing deadline (`StartedAt + 30m`). On non-transient pre-claim admission
+  failure after Preparing — or if transient retries exceed the Preparing
+  deadline — persist Aborting before restoring scheduling. Resume Aborting
+  without admission or re-cordon; retry only restoration/status persistence,
+  then stop at Failed. Preserve pre-existing or externally owned cordons. No
+  automatic retry/reset: repair admission and explicitly recover/replan; a new
+  execution is valid only if live topology still satisfies planning (previously
+  moved Nodes may require manual recovery).
 - Repeat admission/feasibility after drain; recheck drain before claiming.
   Atomically persist Migrating with the single durable relocation claim. Only its
   acknowledged owner submits. Existing ambiguous-outcome intervention semantics

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,10 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
+	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	configfake "github.com/openshift/client-go/config/clientset/versioned/fake"
 	machinefake "github.com/openshift/client-go/machine/clientset/versioned/fake"
+	mcfgfake "github.com/openshift/client-go/machineconfiguration/clientset/versioned/fake"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1214,6 +1217,91 @@ func TestBuildVMotionPlanNormalizesBareTargetNetwork(t *testing.T) {
 	migration.Status.NodeMigration = status
 	if err := validateFrozenHotWorkerDestination(migration, &status.Workers.Nodes[0]); err != nil {
 		t.Fatalf("validateFrozenHotWorkerDestination: %v", err)
+	}
+}
+
+func TestVMotionPlanningRetriesWhileMachineConfigPoolsUpdating(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	h.reconciler.MachineConfigClient = mcfgfake.NewSimpleClientset(
+		&mcfgv1.MachineConfigPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "master"},
+			Status: mcfgv1.MachineConfigPoolStatus{Conditions: []mcfgv1.MachineConfigPoolCondition{
+				{Type: mcfgv1.MachineConfigPoolUpdated, Status: corev1.ConditionFalse},
+				{Type: mcfgv1.MachineConfigPoolUpdating, Status: corev1.ConditionTrue},
+			}},
+		},
+		&mcfgv1.MachineConfigPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker"},
+			Status: mcfgv1.MachineConfigPoolStatus{Conditions: []mcfgv1.MachineConfigPoolCondition{
+				{Type: mcfgv1.MachineConfigPoolUpdated, Status: corev1.ConditionTrue},
+				{Type: mcfgv1.MachineConfigPoolUpdating, Status: corev1.ConditionFalse},
+			}},
+		},
+	)
+
+	// First reconcile records the failure-domain mapping.
+	h.reconcile(t)
+	// Second reconcile must retry without freezing while master MCP is Updating.
+	_, err := h.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: h.key})
+	if err == nil || !strings.Contains(err.Error(), "MachineConfigPools are not converged") {
+		t.Fatalf("Reconcile err = %v, want MachineConfigPools convergence retry", err)
+	}
+	if err := h.apiClient.Get(context.Background(), h.key, h.migration); err != nil {
+		t.Fatal(err)
+	}
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan while MachineConfigPool was Updating")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonRetrying {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Retrying", cond)
+	}
+}
+
+func TestVMotionPlanningBlocksOnVSphereCSIPersistentVolumes(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vsphere-pv-1"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: "csi.vsphere.vmware.com", VolumeHandle: "vol-1"},
+			},
+		},
+	}
+	if _, err := h.kubeClient.CoreV1().PersistentVolumes().Create(context.Background(), pv, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(t) // records mapping
+	h.reconcile(t) // attempts freeze
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan despite vSphere CSI PersistentVolume")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonFailed || !strings.Contains(cond.Message, "vsphere-pv-1") {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Failed naming vsphere-pv-1", cond)
+	}
+}
+
+type failingStorageCheckController struct {
+	noopStorageController
+	err error
+}
+
+func (f failingStorageCheckController) CheckStorageManagement(context.Context, bool) (string, error) {
+	return "", f.err
+}
+
+func TestVMotionPlanningBlocksOnManagedStorageDriver(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	h.reconciler.StorageController = failingStorageCheckController{err: fmt.Errorf("vSphere CSI driver is still Managed")}
+	h.reconcile(t) // records mapping
+	h.reconcile(t) // attempts freeze
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan despite managed CSI driver")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonFailed || !strings.Contains(cond.Message, "Managed") {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Failed naming Managed CSI driver", cond)
 	}
 }
 

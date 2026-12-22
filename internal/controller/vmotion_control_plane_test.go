@@ -911,12 +911,21 @@ func TestHotAdmissionTransientWaitsReportRetryingReason(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r, m := setupRunningPipeline(t)
 			tt.mutate(t, r)
-			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-			if err == nil {
-				t.Fatal("Reconcile succeeded, want admission error")
-			}
-			if isTransientError(err) != tt.wantTransient {
-				t.Fatalf("isTransientError(%v) = %t, want %t", err, isTransientError(err), tt.wantTransient)
+			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(m)})
+			if tt.wantTransient {
+				if err != nil {
+					t.Fatalf("Reconcile returned error %v for transient wait, want nil with RequeueAfter", err)
+				}
+				if res.RequeueAfter == 0 {
+					t.Fatalf("Reconcile RequeueAfter = %v, want > 0 for transient wait", res.RequeueAfter)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("Reconcile succeeded, want permanent admission error")
+				}
+				if isTransientError(err) {
+					t.Fatalf("isTransientError(%v) = true, want false", err)
+				}
 			}
 			got := readExecution(t, r, m)
 			cond := apimeta.FindStatusCondition(got.Status.Conditions, migrationv1alpha1.ConditionWorkloadMigrated)
@@ -946,151 +955,104 @@ func TestCheckControlPlaneHealthUnreadyEtcdPodIsTransient(t *testing.T) {
 	}
 }
 
-func TestPreparingTransientAdmissionRetriesWithoutAborting(t *testing.T) {
-	t.Run("control plane Preparing retries on transient progressing operator", func(t *testing.T) {
-		r, m, backend := newHotControlPlaneFixture(t)
-		m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
-		if err := r.Status().Update(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		serviceCA := &configv1.ClusterOperator{
-			ObjectMeta: metav1.ObjectMeta{Name: "service-ca"},
-			Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
-				{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
-			}},
-		}
-		if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), serviceCA, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+func createProgressingServiceCA(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+	t.Helper()
+	co := &configv1.ClusterOperator{
+		ObjectMeta: metav1.ObjectMeta{Name: "service-ca"},
+		Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
+			{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
+			{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
+			{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
+		}},
+	}
+	if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), co, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
 
-		m = readExecution(t, r, m)
-		_, err := r.reconcileHotControlPlane(context.Background(), m, backend, "operator-ns", "operator-deployment")
-		if err == nil || !isTransientError(err) {
-			t.Fatalf("reconcileHotControlPlane = %v, want transient error", err)
-		}
-		got := readExecution(t, r, m)
-		if state := got.Status.NodeMigration.ControlPlane.Nodes[0].State; state != migrationv1alpha1.NodeMigrationStatePreparing {
-			t.Fatalf("control-plane state = %s, want Preparing (must not abort on transient wait)", state)
-		}
-	})
-
-	t.Run("control plane post-drain re-admission retries on transient progressing operator", func(t *testing.T) {
-		r, m, backend := newHotControlPlaneFixture(t)
-		m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
-		if err := r.Status().Update(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		serviceCA := &configv1.ClusterOperator{
-			ObjectMeta: metav1.ObjectMeta{Name: "service-ca"},
-			Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
-				{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
-			}},
-		}
-		if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), serviceCA, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-
-		m = readExecution(t, r, m)
-		n := &m.Status.NodeMigration.ControlPlane.Nodes[0]
-		_, err := r.relocateHotControlPlane(context.Background(), m, n, backend, "operator-ns", "operator-deployment")
-		if err == nil || !isTransientError(err) {
-			t.Fatalf("relocateHotControlPlane = %v, want transient error", err)
-		}
-		got := readExecution(t, r, m)
-		if state := got.Status.NodeMigration.ControlPlane.Nodes[0].State; state != migrationv1alpha1.NodeMigrationStatePreparing {
-			t.Fatalf("control-plane state = %s, want Preparing (must not abort on transient wait)", state)
-		}
-	})
-
-	t.Run("worker Preparing retries on transient progressing operator", func(t *testing.T) {
-		r, m, backend := newHotControlPlaneFixture(t)
-		m.Status.NodeMigration.Workers.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
-		m.Status.NodeMigration.Workers.Succeeded = 0
-		m.Status.NodeMigration.Workers.Pending = 0
-		if err := r.Status().Update(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		serviceCA := &configv1.ClusterOperator{
-			ObjectMeta: metav1.ObjectMeta{Name: "service-ca"},
-			Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
-				{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
-			}},
-		}
-		if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), serviceCA, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-
-		m = readExecution(t, r, m)
-		_, err := r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment")
-		if err == nil || !isTransientError(err) {
-			t.Fatalf("reconcileHotWorkers = %v, want transient error", err)
-		}
-		got := readExecution(t, r, m)
-		if state := got.Status.NodeMigration.Workers.Nodes[0].State; state != migrationv1alpha1.NodeMigrationStatePreparing {
-			t.Fatalf("worker state = %s, want Preparing (must not abort on transient wait)", state)
-		}
-	})
-
-	t.Run("worker post-drain re-admission retries on transient progressing operator", func(t *testing.T) {
-		r, m, backend := newHotControlPlaneFixture(t)
-		m.Status.NodeMigration.Workers.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
-		m.Status.NodeMigration.Workers.Succeeded = 0
-		m.Status.NodeMigration.Workers.Pending = 0
-		if err := r.Status().Update(context.Background(), m); err != nil {
-			t.Fatal(err)
-		}
-		// Move non-DaemonSet fixture pods off worker-0 so drain succeeds cleanly and reaches post-drain re-admission.
-		pods, err := r.KubeClient.CoreV1().Pods("").List(context.Background(), metav1.ListOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if pod.Spec.NodeName == executionTestNode {
-				pod.Spec.NodeName = "cp-1"
-				if _, err := r.KubeClient.CoreV1().Pods(pod.Namespace).Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
-					t.Fatal(err)
-				}
+func moveExecutionTestPodsOffWorker(t *testing.T, r *VmwareCloudFoundationMigrationReconciler) {
+	t.Helper()
+	pods, err := r.KubeClient.CoreV1().Pods("").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName == executionTestNode {
+			pod.Spec.NodeName = "cp-1"
+			if _, err := r.KubeClient.CoreV1().Pods(pod.Namespace).Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
 			}
 		}
-		serviceCA := &configv1.ClusterOperator{
-			ObjectMeta: metav1.ObjectMeta{Name: "service-ca"},
-			Status: configv1.ClusterOperatorStatus{Conditions: []configv1.ClusterOperatorStatusCondition{
-				{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorProgressing, Status: configv1.ConditionTrue},
-				{Type: configv1.OperatorDegraded, Status: configv1.ConditionFalse},
-			}},
-		}
-		if _, err := r.ConfigClient.ConfigV1().ClusterOperators().Create(context.Background(), serviceCA, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	}
+}
 
-		m = readExecution(t, r, m)
-		n := &m.Status.NodeMigration.Workers.Nodes[0]
-		_, err = r.relocateHotWorker(context.Background(), m, n, backend, "operator-ns", "operator-deployment")
-		if err == nil || !isTransientError(err) {
-			t.Fatalf("relocateHotWorker = %v, want transient error", err)
-		}
-		got := readExecution(t, r, m)
-		if state := got.Status.NodeMigration.Workers.Nodes[0].State; state != migrationv1alpha1.NodeMigrationStatePreparing {
-			t.Fatalf("worker state = %s, want Preparing (must not abort on transient wait)", state)
-		}
-	})
+func TestPreparingTransientAdmissionRetriesWithoutAborting(t *testing.T) {
+	now := metav1.Now()
+	cases := []struct {
+		name      string
+		isWorker  bool
+		postDrain bool
+	}{
+		{name: "control plane start-of-pass", isWorker: false, postDrain: false},
+		{name: "control plane post-drain", isWorker: false, postDrain: true},
+		{name: "worker start-of-pass", isWorker: true, postDrain: false},
+		{name: "worker post-drain", isWorker: true, postDrain: true},
+	}
 
-	t.Run("control plane Preparing still aborts on permanent admission failure", func(t *testing.T) {
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			r, m, backend := newHotControlPlaneFixture(t)
+			if tt.isWorker {
+				m.Status.NodeMigration.Workers.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.Workers.Nodes[0].StartedAt = &now
+				m.Status.NodeMigration.Workers.Succeeded = 0
+				m.Status.NodeMigration.Workers.Pending = 0
+			} else {
+				m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.ControlPlane.Nodes[0].StartedAt = &now
+			}
+			if err := r.Status().Update(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if tt.isWorker && tt.postDrain {
+				moveExecutionTestPodsOffWorker(t, r)
+			}
+			createProgressingServiceCA(t, r)
+			m = readExecution(t, r, m)
+
+			var err error
+			switch {
+			case tt.isWorker && tt.postDrain:
+				_, err = r.relocateHotWorker(context.Background(), m, &m.Status.NodeMigration.Workers.Nodes[0], backend, "operator-ns", "operator-deployment")
+			case tt.isWorker:
+				_, err = r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			case tt.postDrain:
+				_, err = r.relocateHotControlPlane(context.Background(), m, &m.Status.NodeMigration.ControlPlane.Nodes[0], backend, "operator-ns", "operator-deployment")
+			default:
+				_, err = r.reconcileHotControlPlane(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			}
+			if err == nil || !isTransientError(err) {
+				t.Fatalf("admission call = %v, want transient error", err)
+			}
+			got := readExecution(t, r, m)
+			state := got.Status.NodeMigration.ControlPlane.Nodes[0].State
+			if tt.isWorker {
+				state = got.Status.NodeMigration.Workers.Nodes[0].State
+			}
+			if state != migrationv1alpha1.NodeMigrationStatePreparing {
+				t.Fatalf("node state = %s, want Preparing (must not abort on transient wait)", state)
+			}
+		})
+	}
+
+	t.Run("permanent admission failure still aborts", func(t *testing.T) {
 		r, m, backend := newHotControlPlaneFixture(t)
 		m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
 		if err := r.Status().Update(context.Background(), m); err != nil {
 			t.Fatal(err)
 		}
 		m = readExecution(t, r, m)
-		// Missing operator identity is a permanent admission failure.
 		if _, err := r.reconcileHotControlPlane(context.Background(), m, backend, "", ""); err != nil {
 			t.Fatalf("reconcileHotControlPlane permanent failure returned err %v, want nil after persisting Aborting", err)
 		}
@@ -1099,4 +1061,64 @@ func TestPreparingTransientAdmissionRetriesWithoutAborting(t *testing.T) {
 			t.Fatalf("control-plane state = %s, want Aborting on permanent admission failure", state)
 		}
 	})
+}
+
+func TestPreparingTransientAdmissionAbortsAfterTimeout(t *testing.T) {
+	expired := metav1.NewTime(time.Now().Add(-vmotionPreparingTimeout - time.Minute))
+	cases := []struct {
+		name      string
+		isWorker  bool
+		postDrain bool
+	}{
+		{name: "control plane start-of-pass", isWorker: false, postDrain: false},
+		{name: "control plane post-drain", isWorker: false, postDrain: true},
+		{name: "worker start-of-pass", isWorker: true, postDrain: false},
+		{name: "worker post-drain", isWorker: true, postDrain: true},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			r, m, backend := newHotControlPlaneFixture(t)
+			if tt.isWorker {
+				m.Status.NodeMigration.Workers.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.Workers.Nodes[0].StartedAt = &expired
+				m.Status.NodeMigration.Workers.Succeeded = 0
+				m.Status.NodeMigration.Workers.Pending = 0
+			} else {
+				m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.ControlPlane.Nodes[0].StartedAt = &expired
+			}
+			if err := r.Status().Update(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if tt.isWorker && tt.postDrain {
+				moveExecutionTestPodsOffWorker(t, r)
+			}
+			createProgressingServiceCA(t, r)
+			m = readExecution(t, r, m)
+
+			var err error
+			switch {
+			case tt.isWorker && tt.postDrain:
+				_, err = r.relocateHotWorker(context.Background(), m, &m.Status.NodeMigration.Workers.Nodes[0], backend, "operator-ns", "operator-deployment")
+			case tt.isWorker:
+				_, err = r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			case tt.postDrain:
+				_, err = r.relocateHotControlPlane(context.Background(), m, &m.Status.NodeMigration.ControlPlane.Nodes[0], backend, "operator-ns", "operator-deployment")
+			default:
+				_, err = r.reconcileHotControlPlane(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			}
+			if err != nil {
+				t.Fatalf("admission call returned err %v, want nil after persisting Aborting", err)
+			}
+			got := readExecution(t, r, m)
+			state := got.Status.NodeMigration.ControlPlane.Nodes[0].State
+			if tt.isWorker {
+				state = got.Status.NodeMigration.Workers.Nodes[0].State
+			}
+			if state != migrationv1alpha1.NodeMigrationStateAborting {
+				t.Fatalf("node state = %s, want Aborting after Preparing timeout", state)
+			}
+		})
+	}
 }

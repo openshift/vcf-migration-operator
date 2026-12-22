@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	configv1 "github.com/openshift/api/config/v1"
+	fakeconfig "github.com/openshift/client-go/config/clientset/versioned/fake"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1091,13 +1093,54 @@ func TestVMotionColdRelocationRequiresSuccessfulShutdown(t *testing.T) {
 }
 
 func TestVMotionPlacementDoesNotAdoptLiveDatacenter(t *testing.T) {
-	_, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
+	r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
 	m.Spec.FailureDomains[0].Topology.Datacenter = "edited-datacenter"
 	n := &m.Status.NodeMigration.Workers.Nodes[0]
-	got, err := targetVMotionPlacement(m, n)
+	got, err := r.targetVMotionPlacement(context.Background(), m, n)
 	if err != nil || got.Datacenter != executionTestTargetDC {
 		t.Fatalf("targetVMotionPlacement = %+v, %v; must retain frozen datacenter %q", got, err, executionTestTargetDC)
 	}
+}
+
+func TestVMotionPlacementDefaultsFolderToInfraID(t *testing.T) {
+	t.Run("omitted folder defaults to /<dc>/vm/<infraID>", func(t *testing.T) {
+		r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
+		r.ConfigClient = fakeconfig.NewSimpleClientset(&configv1.Infrastructure{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+			Status:     configv1.InfrastructureStatus{InfrastructureName: "test-cluster-abc12"},
+		})
+		m.Spec.FailureDomains[0].Topology.Folder = ""
+		n := &m.Status.NodeMigration.Workers.Nodes[0]
+		got, err := r.targetVMotionPlacement(context.Background(), m, n)
+		want := "/" + executionTestTargetDC + "/vm/test-cluster-abc12"
+		if err != nil || got.Folder != want {
+			t.Fatalf("targetVMotionPlacement Folder = %q (err=%v), want %q", got.Folder, err, want)
+		}
+	})
+
+	t.Run("explicit folder takes precedence over infraID default", func(t *testing.T) {
+		r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
+		r.ConfigClient = fakeconfig.NewSimpleClientset(&configv1.Infrastructure{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+			Status:     configv1.InfrastructureStatus{InfrastructureName: "test-cluster-abc12"},
+		})
+		m.Spec.FailureDomains[0].Topology.Folder = "/" + executionTestTargetDC + "/vm/custom-folder"
+		n := &m.Status.NodeMigration.Workers.Nodes[0]
+		got, err := r.targetVMotionPlacement(context.Background(), m, n)
+		if err != nil || got.Folder != "/"+executionTestTargetDC+"/vm/custom-folder" {
+			t.Fatalf("targetVMotionPlacement Folder = %q (err=%v), want custom folder", got.Folder, err)
+		}
+	})
+
+	t.Run("missing ConfigClient leaves folder empty", func(t *testing.T) {
+		r, m := newVMotionExecutionFixture(t, interceptor.Funcs{})
+		m.Spec.FailureDomains[0].Topology.Folder = ""
+		n := &m.Status.NodeMigration.Workers.Nodes[0]
+		got, err := r.targetVMotionPlacement(context.Background(), m, n)
+		if err != nil || got.Folder != "" {
+			t.Fatalf("targetVMotionPlacement Folder = %q (err=%v), want empty", got.Folder, err)
+		}
+	})
 }
 
 func TestVMotionClaimRejectsMissingFrozenDatacenter(t *testing.T) {

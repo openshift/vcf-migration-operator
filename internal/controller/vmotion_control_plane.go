@@ -55,6 +55,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 	}
 
 	if !isConditionComplete(migration, migrationv1alpha1.ConditionInfrastructurePrepared) {
+		if migration.Status.NodeMigration != nil {
+			migration.Status.NodeMigration.Progress = "Executing Hot VMotion migration"
+		}
 		util.SetCondition(migration, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "VMotion plan frozen and validated")
 		if r.Recorder != nil {
 			r.Recorder.Eventf(migration, nil, "Normal", migrationv1alpha1.ConditionInfrastructurePrepared, migrationv1alpha1.ConditionInfrastructurePrepared, "VMotion plan frozen and validated")
@@ -104,10 +107,14 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 			return ctrl.Result{}, nil
 		}
 		if err != nil {
-			log.Error(err, "VMotion condition processing failed", "condition", condType)
 			util.SetCondition(migration, condType, metav1.ConditionFalse, reasonForError(err), err.Error())
-			if r.Recorder != nil {
-				r.Recorder.Eventf(migration, nil, "Warning", "ConditionFailed", "ConditionFailed", "Condition %s failed: %v", condType, err)
+			if isTransientError(err) {
+				log.V(1).Info("VMotion condition waiting for transient blocker", "condition", condType, "reason", err.Error())
+			} else {
+				log.Error(err, "VMotion condition processing failed", "condition", condType)
+				if r.Recorder != nil {
+					r.Recorder.Eventf(migration, nil, "Warning", "ConditionFailed", "ConditionFailed", "Condition %s failed: %v", condType, err)
+				}
 			}
 		}
 		// Refresh NodeMigration from API server so updateStatus does not
@@ -126,6 +133,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 			return ctrl.Result{}, statusErr
 		}
 		if err != nil {
+			if isTransientError(err) {
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			}
 			return ctrl.Result{}, err
 		}
 		return result, nil
@@ -287,8 +297,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotControlPlane(ctx 
 		return wait, fmt.Errorf("reconciling Hot control plane: operation evidence is missing; refusing replay")
 	}
 	if err := r.admitHotControlPlane(ctx, m, n, backend, namespace, deployment); err != nil {
-		if n.State == migrationv1alpha1.NodeMigrationStatePreparing && !isTransientError(err) {
-			return wait, r.beginHotWorkerAbort(ctx, m, n, err)
+		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
+			return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 		}
 		return wait, err
 	}
@@ -321,10 +331,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotControlPlane(ctx c
 		return wait, err
 	}
 	if err := r.admitHotControlPlane(ctx, m, n, backend, namespace, deployment); err != nil {
-		if isTransientError(err) {
-			return wait, err
-		}
-		return wait, r.beginHotWorkerAbort(ctx, m, n, err)
+		return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 	}
 	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
 	if err != nil || !drained {

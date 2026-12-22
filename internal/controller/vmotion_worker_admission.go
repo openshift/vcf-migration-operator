@@ -109,7 +109,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerPlacement(ctx c
 	if err := r.validateHotWorkerSourceOwner(ctx, m, n, source, backend); err != nil {
 		return err
 	}
-	placement, err := targetVMotionPlacement(m, n)
+	placement, err := r.targetVMotionPlacement(ctx, m, n)
 	if err != nil {
 		return err
 	}

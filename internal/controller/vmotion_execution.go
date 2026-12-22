@@ -132,7 +132,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 		if !reflect.DeepEqual(node, vmotionActionNode(expected.Status.NodeMigration, nodeName)) {
 			return false, nil
 		}
-		if _, err := targetVMotionPlacement(latest, node); err != nil {
+		if _, err := r.targetVMotionPlacement(ctx, latest, node); err != nil {
 			return false, err
 		}
 		previous := vmotionOutcome(node, kind)
@@ -181,7 +181,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 	a := claimed.Status.NodeMigration.ActiveAction
 	submitCtx, cancel := context.WithDeadline(ctx, a.Deadline.Time)
 	defer cancel()
-	submission, submitErr := callVMotionMutation(submitCtx, claimed, backend)
+	submission, submitErr := r.callVMotionMutation(submitCtx, claimed, backend)
 	// Persist received evidence even if the mutation's context expired. This
 	// detached, bounded write grants no permission to replay the mutation.
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), vmotionReadTimeout)
@@ -206,14 +206,14 @@ func canRetryVMotionAction(s *migrationv1alpha1.NodeMigrationStatus, nodeName st
 		(ack != nil && ack.ActionID == a.ActionID && a.Kind == kind && a.NodeName == nodeName)
 }
 
-func callVMotionMutation(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, backend vsphere.VMotionMutationBackend) (vsphere.VMotionSubmission, error) {
+func (r *VmwareCloudFoundationMigrationReconciler) callVMotionMutation(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, backend vsphere.VMotionMutationBackend) (vsphere.VMotionSubmission, error) {
 	s := m.Status.NodeMigration
 	a := s.ActiveAction
 	if a.Kind == migrationv1alpha1.NodeMigrationActionShutdownGuest {
 		return backend.ShutdownGuest(ctx, a.OwnerVCenter, s.FrozenPlan.SourceDatacenter, a.VMBIOSUUID)
 	}
 	n := vmotionActionNode(s, a.NodeName)
-	target, err := targetVMotionPlacement(m, n)
+	target, err := r.targetVMotionPlacement(ctx, m, n)
 	if err != nil {
 		return vsphere.VMotionSubmission{}, err
 	}
@@ -223,7 +223,7 @@ func callVMotionMutation(ctx context.Context, m *migrationv1alpha1.VmwareCloudFo
 	return backend.Relocate(ctx, a.OwnerVCenter, s.FrozenPlan.SourceDatacenter, a.VMBIOSUUID, target)
 }
 
-func targetVMotionPlacement(m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) (vsphere.VMotionPlacement, error) {
+func (r *VmwareCloudFoundationMigrationReconciler) targetVMotionPlacement(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) (vsphere.VMotionPlacement, error) {
 	if n.TargetDatacenter == "" {
 		return vsphere.VMotionPlacement{}, fmt.Errorf("resolving frozen VMotion destination for node %q: target datacenter is not recorded", n.Name)
 	}
@@ -232,6 +232,18 @@ func targetVMotionPlacement(m *migrationv1alpha1.VmwareCloudFoundationMigration,
 		if fd.Name == n.TargetFailureDomain {
 			folder = fd.Topology.Folder
 			break
+		}
+	}
+	// When topology.folder is omitted, DestinationInitialized creates /<dc>/vm/<infraID>
+	// with the cluster ownership tag; default relocation into that folder so VMs do not
+	// land directly under the datacenter vm root.
+	if folder == "" && r.ConfigClient != nil {
+		infra, err := openshift.NewInfrastructureManager(r.ConfigClient).Get(ctx)
+		if err != nil {
+			return vsphere.VMotionPlacement{}, fmt.Errorf("resolving default target folder for node %q: %w", n.Name, err)
+		}
+		if infra.Status.InfrastructureName != "" {
+			folder = "/" + strings.TrimPrefix(n.TargetDatacenter, "/") + "/vm/" + infra.Status.InfrastructureName
 		}
 	}
 	return vsphere.VMotionPlacement{VCenter: m.Status.NodeMigration.FrozenPlan.DestinationVCenter, Datacenter: n.TargetDatacenter,

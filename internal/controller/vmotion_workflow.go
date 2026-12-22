@@ -20,6 +20,22 @@ import (
 
 // reconcileHotWorkers is intentionally private and not called by the public
 // planning-only selector. It completes workers only, never the whole migration.
+// Bound post-cordon transient admission waits during Preparing so an
+// operator/PDB deadlock caused by the drain cannot hold a node cordoned
+// indefinitely.
+const vmotionPreparingTimeout = 30 * time.Minute
+
+func isHotPreparingDeadlineExceeded(n *migrationv1alpha1.NodeMigrationProgress) bool {
+	return n.StartedAt == nil || time.Since(n.StartedAt.Time) > vmotionPreparingTimeout
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) handleHotPreparingAdmissionError(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, err error) error {
+	if isTransientError(err) && !isHotPreparingDeadlineExceeded(n) {
+		return err
+	}
+	return r.beginHotWorkerAbort(ctx, m, n, err)
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, backend vsphere.VMotionBackend, namespace, deployment string) (ctrl.Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
 	defer cancel()
@@ -79,8 +95,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		return wait, fmt.Errorf("reconciling Hot workers: operation evidence is missing; refusing replay")
 	}
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
-		if n.State == migrationv1alpha1.NodeMigrationStatePreparing && !isTransientError(err) {
-			return wait, r.beginHotWorkerAbort(ctx, m, n, err)
+		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
+			return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 		}
 		return wait, err
 	}
@@ -134,10 +150,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 	// Repeat admission after eviction; no status transition separates this check
 	// from the durable claim. Only the claim owner can submit the relocation.
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
-		if isTransientError(err) {
-			return wait, err
-		}
-		return wait, r.beginHotWorkerAbort(ctx, m, n, err)
+		return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 	}
 	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
 	if err != nil || !drained {
