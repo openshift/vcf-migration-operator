@@ -3,6 +3,7 @@ package openshift
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -116,8 +117,11 @@ func (n *NodeMigrationManager) restoreScheduling(ctx context.Context, name strin
 }
 
 // Drain performs one nonblocking eviction pass. false means eviction or pod
-// termination is pending. Unmanaged pods and emptyDir data block instead of
-// forcing deletion. Mirror and DaemonSet pods remain on the Node.
+// termination is pending. Unmanaged pods block instead of forcing deletion;
+// controller-managed pods with emptyDir volumes are evicted normally via
+// policy/v1 Eviction (matching OpenShift MCO/MAO node drain behavior). Mirror,
+// DaemonSet, and OpenShift control-plane static-pod guard pods remain on the
+// Node.
 func (n *NodeMigrationManager) Drain(ctx context.Context, name string, uid types.UID) (bool, error) {
 	node, err := n.node(ctx, name, uid)
 	if err != nil {
@@ -200,13 +204,32 @@ func migrationDrainDisposition(pod *corev1.Pod) (bool, error) {
 	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return true, nil
 	}
+	if isOpenShiftControlPlaneGuardPod(pod) {
+		return true, nil
+	}
 	if owner == nil {
 		return false, fmt.Errorf("draining pod %s/%s: unmanaged pod requires administrator handling", pod.Namespace, pod.Name)
 	}
-	for _, volume := range pod.Spec.Volumes {
-		if volume.EmptyDir != nil {
-			return false, fmt.Errorf("draining pod %s/%s: emptyDir data requires administrator handling", pod.Namespace, pod.Name)
-		}
-	}
 	return false, nil
+}
+
+// isOpenShiftControlPlaneGuardPod identifies the bare guard pods managed by
+// OpenShift static-pod operators. Evicting them triggers immediate operator
+// recreation with spec.nodeName pinned, which would loop Drain indefinitely.
+func isOpenShiftControlPlaneGuardPod(pod *corev1.Pod) bool {
+	if pod.Labels["app"] != "guard" || pod.Spec.ServiceAccountName != "guard-sa" {
+		return false
+	}
+	if pod.Spec.NodeName == "" || !strings.HasSuffix(pod.Name, "-"+pod.Spec.NodeName) {
+		return false
+	}
+	switch pod.Namespace {
+	case "openshift-etcd",
+		"openshift-kube-apiserver",
+		"openshift-kube-controller-manager",
+		"openshift-kube-scheduler":
+		return true
+	default:
+		return false
+	}
 }

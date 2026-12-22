@@ -14,18 +14,20 @@ import (
 
 func TestOperatorAvailabilityAdmission(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		mutate func(*corev1.Pod, *corev1.Node, *policyv1.PodDisruptionBudget)
-		want   bool
+		name      string
+		onPlanned bool
+		mutate    func(*corev1.Pod, *corev1.Node, *policyv1.PodDisruptionBudget)
+		want      bool
 	}{
-		{name: "ready standby", want: true},
+		{name: "ready standby", onPlanned: true, want: true},
 		{name: "same node", mutate: func(p *corev1.Pod, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) { p.Spec.NodeName = "planned" }},
 		{name: "terminating pod", mutate: func(p *corev1.Pod, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) {
 			now := metav1.Now()
 			p.DeletionTimestamp = &now
 		}},
 		{name: "unready node", mutate: func(_ *corev1.Pod, n *corev1.Node, _ *policyv1.PodDisruptionBudget) { n.Status.Conditions = nil }},
-		{name: "PDB refuses", mutate: func(_ *corev1.Pod, _ *corev1.Node, p *policyv1.PodDisruptionBudget) { p.Status.DisruptionsAllowed = 0 }},
+		{name: "PDB refuses with pod on planned node", onPlanned: true, mutate: func(_ *corev1.Pod, _ *corev1.Node, p *policyv1.PodDisruptionBudget) { p.Status.DisruptionsAllowed = 0 }},
+		{name: "PDB zero allowed after planned node evicted", mutate: func(_ *corev1.Pod, _ *corev1.Node, p *policyv1.PodDisruptionBudget) { p.Status.DisruptionsAllowed = 0 }, want: true},
 		{name: "stale PDB", mutate: func(_ *corev1.Pod, _ *corev1.Node, p *policyv1.PodDisruptionBudget) { p.Status.ObservedGeneration = 0 }},
 		{name: "unowned pod", mutate: func(p *corev1.Pod, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) { p.OwnerReferences = nil }},
 	} {
@@ -48,7 +50,17 @@ func TestOperatorAvailabilityAdmission(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(pod, node, pdb)
 			}
-			manager := NewPodManager(fake.NewClientset(deployment, rs, pod, node, pdb))
+			client := fake.NewClientset(deployment, rs, pod, node, pdb)
+			if tt.onPlanned {
+				plannedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "operator", Name: "active", Labels: selector.MatchLabels,
+					OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &controller}}},
+					Spec: corev1.PodSpec{NodeName: "planned"}, Status: corev1.PodStatus{Phase: corev1.PodRunning,
+						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+				if _, err := client.CoreV1().Pods("operator").Create(context.Background(), plannedPod, metav1.CreateOptions{}); err != nil {
+					t.Fatalf("creating planned pod: %v", err)
+				}
+			}
+			manager := NewPodManager(client)
 			got, err := manager.CheckOperatorAvailability(context.Background(), "operator", "manager", "planned")
 			if err != nil || got != tt.want {
 				t.Fatalf("CheckOperatorAvailability: got %t, error %v, want %t", got, err, tt.want)

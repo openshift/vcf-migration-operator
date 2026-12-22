@@ -79,7 +79,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		return wait, fmt.Errorf("reconciling Hot workers: operation evidence is missing; refusing replay")
 	}
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
-		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
+		if n.State == migrationv1alpha1.NodeMigrationStatePreparing && !isTransientError(err) {
 			return wait, r.beginHotWorkerAbort(ctx, m, n, err)
 		}
 		return wait, err
@@ -134,6 +134,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 	// Repeat admission after eviction; no status transition separates this check
 	// from the durable claim. Only the claim owner can submit the relocation.
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
+		if isTransientError(err) {
+			return wait, err
+		}
 		return wait, r.beginHotWorkerAbort(ctx, m, n, err)
 	}
 	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)

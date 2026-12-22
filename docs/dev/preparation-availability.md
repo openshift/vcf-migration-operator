@@ -52,8 +52,11 @@ voluntary eviction, not Deployment-controlled rollout or involuntary failures.
 
 `PodManager.CheckOperatorAvailability(namespace, deploymentName, plannedNode)` is
 the admission primitive for PR 6. It requires two desired replicas, a current
-matching PDB permitting disruption, and a nonterminating Ready/Running pod on a
-different Ready Node. Pod → ReplicaSet → Deployment UID ownership is checked.
+matching PDB (permitting disruption whenever an operator replica is scheduled on
+`plannedNode`; after eviction off `plannedNode`, a Ready off-node replica is
+sufficient even if hostname anti-affinity holds the replacement Pending on a
+two-worker cluster), and a nonterminating Ready/Running pod on a different Ready
+Node. Pod → ReplicaSet → Deployment UID ownership is checked.
 Missing resources block; API errors are returned. RBAC adds read-only ReplicaSet
 and PDB access. The gate must be called immediately before disruption and does
 not replace normal eviction/PDB enforcement. The private Hot worker workflow

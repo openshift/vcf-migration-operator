@@ -38,7 +38,7 @@ enable VM relocation.
   source VM identity/location/power plus native feasibility with no findings.
 - Persist Preparing before disruption; preserve frozen original scheduling state.
   Cordon with execution ownership, then use UID-preconditioned policy/v1 eviction.
-  Respect PDB refusal, unmanaged/emptyDir blockers and pod termination waits.
+  Respect PDB refusal, unmanaged-pod blockers and pod termination waits.
 - On pre-claim admission failure after Preparing, persist Aborting before
   restoring scheduling. Resume Aborting without admission or re-cordon; retry
   only restoration/status persistence, then stop at Failed. Preserve pre-existing

@@ -92,7 +92,23 @@ func TestNodeMigrationDrainSafety(t *testing.T) {
 		{name: "daemon", pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Controller: &controller}}}}, skip: true},
 		{name: "unmanaged", blocked: true},
 		{name: "emptyDir", pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Controller: &controller}}},
-			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}}, blocked: true},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}}, skip: false, blocked: false},
+		{name: "openshiftControlPlaneGuard", pod: corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-etcd", Name: "etcd-guard-control-plane-0", Labels: map[string]string{"app": "guard"}},
+			Spec:       corev1.PodSpec{NodeName: "control-plane-0", ServiceAccountName: "guard-sa"},
+		}, skip: true},
+		{name: "openshiftApiserverGuard", pod: corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-kube-apiserver", Name: "kube-apiserver-guard-control-plane-0", Labels: map[string]string{"app": "guard"}},
+			Spec:       corev1.PodSpec{NodeName: "control-plane-0", ServiceAccountName: "guard-sa"},
+		}, skip: true},
+		{name: "nonCoreGuardLabelBlocked", pod: corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "user-ns", Name: "app-guard-control-plane-0", Labels: map[string]string{"app": "guard"}},
+			Spec:       corev1.PodSpec{NodeName: "control-plane-0", ServiceAccountName: "guard-sa"},
+		}, blocked: true},
+		{name: "wrongServiceAccountGuardBlocked", pod: corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "openshift-etcd", Name: "etcd-guard-control-plane-0", Labels: map[string]string{"app": "guard"}},
+			Spec:       corev1.PodSpec{NodeName: "control-plane-0", ServiceAccountName: "default"},
+		}, blocked: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			skip, err := migrationDrainDisposition(&tt.pod)

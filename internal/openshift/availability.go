@@ -42,7 +42,7 @@ func (p *PodManager) CheckOperatorAvailability(ctx context.Context, namespace, d
 		return false, fmt.Errorf("getting operator disruption budget: %w", err)
 	}
 	if pdb.DeletionTimestamp != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.Type != intstr.Int || pdb.Spec.MinAvailable.IntVal != 1 ||
-		pdb.Status.ObservedGeneration != pdb.Generation || pdb.Status.DisruptionsAllowed < 1 {
+		pdb.Status.ObservedGeneration != pdb.Generation {
 		return false, nil
 	}
 	if !reflect.DeepEqual(pdb.Spec.Selector, deployment.Spec.Selector) {
@@ -56,6 +56,13 @@ func (p *PodManager) CheckOperatorAvailability(ctx context.Context, namespace, d
 	if err != nil {
 		return false, fmt.Errorf("listing operator replicas: %w", err)
 	}
+	// Require PDB disruption allowance only when an operator pod is still on
+	// plannedNode; after eviction on a two-worker cluster, the replacement pod
+	// stays Pending (hostname anti-affinity) and DisruptionsAllowed is 0 even
+	// though the surviving off-node replica is healthy and unaffected.
+	if pdb.Status.DisruptionsAllowed < 1 && hasOperatorPodOnNode(pods.Items, plannedNode, budgetSelector) {
+		return false, nil
+	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if !isReadyOffNodeOperatorReplica(pod, plannedNode) || !budgetSelector.Matches(labels.Set(pod.Labels)) {
@@ -67,6 +74,15 @@ func (p *PodManager) CheckOperatorAvailability(ctx context.Context, namespace, d
 		}
 	}
 	return false, nil
+}
+
+func hasOperatorPodOnNode(pods []corev1.Pod, nodeName string, selector labels.Selector) bool {
+	for i := range pods {
+		if pods[i].Spec.NodeName == nodeName && selector.Matches(labels.Set(pods[i].Labels)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isReadyOffNodeOperatorReplica(pod *corev1.Pod, plannedNode string) bool {

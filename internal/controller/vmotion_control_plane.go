@@ -287,7 +287,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotControlPlane(ctx 
 		return wait, fmt.Errorf("reconciling Hot control plane: operation evidence is missing; refusing replay")
 	}
 	if err := r.admitHotControlPlane(ctx, m, n, backend, namespace, deployment); err != nil {
-		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
+		if n.State == migrationv1alpha1.NodeMigrationStatePreparing && !isTransientError(err) {
 			return wait, r.beginHotWorkerAbort(ctx, m, n, err)
 		}
 		return wait, err
@@ -321,6 +321,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotControlPlane(ctx c
 		return wait, err
 	}
 	if err := r.admitHotControlPlane(ctx, m, n, backend, namespace, deployment); err != nil {
+		if isTransientError(err) {
+			return wait, err
+		}
 		return wait, r.beginHotWorkerAbort(ctx, m, n, err)
 	}
 	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
