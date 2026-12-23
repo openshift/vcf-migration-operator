@@ -93,11 +93,34 @@ Uses golangci-lint v2.1.0. Config in `.golangci.yml`.
 make bundle
 
 # Build and push bundle + catalog images
-make bundle-build bundle-push BUNDLE_IMG=<registry>/vcf-migration-operator-bundle:v0.1.0
+make bundle-build bundle-push BUNDLE_IMG=<registry>/vcf-migration-operator-bundle:v0.1.0 IMG=<registry>/vcf-migration-operator:v0.1.0
 make catalog-build catalog-push CATALOG_IMG=<registry>/vcf-migration-operator-catalog:v0.1.0
 ```
 
 `make bundle-verify` checks that the bundle is up-to-date with the current code.
+
+### Consolidated bundle build
+
+A single `bundle.Dockerfile` drives both local and Konflux bundle builds. Its
+builder stage substitutes the operator image reference in the committed bundle
+manifests (`ARG ORIGINAL_IMG` → `ARG IMG`) before copying them into the final
+`FROM scratch` image, and sets the bundle ownership (`--chown=1001:0`) and
+runtime user (`USER 1001:0`).
+
+- `operator-sdk` regenerates the `FROM scratch` stage on every `make bundle`.
+  The target snapshots `bundle.Dockerfile` beforehand and passes it to
+  `hack/patch-bundle-dockerfile.sh`, which preserves the builder stage verbatim
+  and re-appends the rewritten COPY/USER directives and Red Hat labels. The
+  script is idempotent, so `make bundle-verify` stays stable.
+- The builder stage — including the `ARG IMG` operator digest (maintained by
+  Konflux image automation) and the `go-toolset` base image — lives in
+  `bundle.Dockerfile` and is never regenerated, so base-image bumps and digest
+  nudges are preserved. An `@sha256:placeholder` default fails the build fast;
+  an unsuccessful substitution fails explicitly.
+- Override the image for local builds with `make bundle-build IMG=<ref>` (passed
+  through as the `IMG` build argument). `hack/create-bundle-index-image.sh` uses
+  the same substitution path.
+- Regression tests: `python3 hack/test-patch-bundle-dockerfile.py`.
 
 ## Adding a New Reconciliation Phase
 

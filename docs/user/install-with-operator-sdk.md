@@ -28,11 +28,11 @@ The Makefile defaults to Podman. The Dockerfile's Go builder must satisfy `go.mo
 2. Generate, build, and push the bundle referencing the operator image:
 
    ```bash
-   make bundle OPERATOR_SDK=operator-sdk IMG="$IMG" VERSION="$VERSION"
-   make bundle-build bundle-push BUNDLE_IMG="$BUNDLE_IMG"
+   make bundle OPERATOR_SDK=operator-sdk VERSION="$VERSION"
+   make bundle-build bundle-push BUNDLE_IMG="$BUNDLE_IMG" IMG="$IMG"
    ```
 
-   `make bundle` regenerates and validates the bundle. Check the generated CSV's image and version in `bundle/manifests/vcf-migration-operator.clusterserviceversion.yaml` before publishing.
+   `make bundle` regenerates and validates the bundle against the default image; `make bundle-build` substitutes `IMG` into the bundle at build time. Check the version in `bundle/manifests/vcf-migration-operator.clusterserviceversion.yaml` before publishing.
 
 3. Create a fresh installation namespace, run the bundle, and check readiness:
 

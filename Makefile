@@ -302,19 +302,22 @@ endif
 bundle: manifests kustomize operator-sdk ## Generate bundle manifests and metadata, then validate generated files.
 	$(OPERATOR_SDK) generate kustomize manifests -q
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
-	@# Operator SDK rewrites createdAt on every run. Keep it when regenerating an existing CSV.
+	@# Operator SDK rewrites createdAt and the builder stage on every run. Snapshot them before regenerating and restore afterwards.
 	csv=bundle/manifests/vcf-migration-operator.clusterserviceversion.yaml; \
 	created_at=; \
 	if [ -f "$$csv" ]; then \
 		created_at=$$(sed -n 's/^    createdAt: "\([0-9TZ:-]*\)"$$/\1/p' "$$csv"); \
 	fi; \
+	snapshot=$$(mktemp); \
+	trap 'rm -f "$$snapshot"' EXIT; \
+	cp bundle.Dockerfile "$$snapshot"; \
 	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS); \
 	if [ -n "$$created_at" ]; then \
 		sed -i.bak "s/^    createdAt: .*/    createdAt: \"$$created_at\"/" "$$csv"; \
 		rm -f "$$csv.bak"; \
-	fi
+	fi; \
+	VERSION=$(VERSION) hack/patch-bundle-dockerfile.sh "$$snapshot"
 	$(OPERATOR_SDK) bundle validate ./bundle
-	VERSION=$(VERSION) hack/patch-bundle-dockerfile.sh
 
 .PHONY: bundle-verify
 bundle-verify: bundle ## Verify that 'make bundle' was run and the bundle is up-to-date
@@ -326,7 +329,7 @@ verify-diff: ## Verify that no files have changed in the versioned working tree
 
 .PHONY: bundle-build
 bundle-build: ## Build the bundle image.
-	$(CONTAINER_TOOL) build -f bundle.Dockerfile -t $(BUNDLE_IMG) .
+	$(CONTAINER_TOOL) build --build-arg IMG=$(IMG) -f bundle.Dockerfile -t $(BUNDLE_IMG) .
 
 .PHONY: bundle-push
 bundle-push: ## Push the bundle image.

@@ -192,9 +192,6 @@ replace_field Makefile "VERSION ?= " "" "$new_version" 1 true
 replace_field Dockerfile 'LABEL release="' '"' "$new_version" 1
 replace_field Dockerfile 'LABEL version="' '"' "$new_version" 1
 replace_cpe_label Dockerfile "$new_major_minor"
-replace_field bundle.konflux.Dockerfile 'LABEL release="' '"' "$new_version" 1
-replace_field bundle.konflux.Dockerfile 'LABEL version="' '"' "$new_version" 1
-replace_cpe_label bundle.konflux.Dockerfile "$new_major_minor"
 replace_field docs/dev/development.md 'vcf-migration-operator-bundle:v' '' "$new_version" 1
 replace_field docs/dev/development.md 'vcf-migration-operator-catalog:v' '' "$new_version" 1
 replace_field docs/dev/development.md '| `VERSION` | `' '` |' "$new_version" 1
