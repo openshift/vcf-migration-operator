@@ -1,3 +1,24 @@
+FROM registry.access.redhat.com/ubi9/go-toolset:latest as builder
+ARG IMG=registry.redhat.io/vcf-migration-operator-tech-preview/vcf-migration-rhel9-operator@sha256:ec6f4d56939ae56493a7e360b957851dbfe9e358be9fc07de9dbc59b747a5c79
+ARG ORIGINAL_IMG=registry.ci.openshift.org/origin/vcf-migration-operator:latest
+WORKDIR /code
+COPY ./ ./
+
+# Fail fast if IMG was not overridden from its placeholder default.
+RUN echo "${IMG}" | grep -q "@sha256:placeholder" && \
+    { echo "ERROR: IMG contains placeholder digest; override IMG with a valid image reference."; exit 1; } || true
+
+# Replace the bundle image in the repository with the one specified by the IMG build argument.
+RUN cp -r bundle /tmp/bundle && \
+    find /tmp/bundle -type f -exec sed -i "s|${ORIGINAL_IMG}|${IMG}|g" {} \+ && \
+    if [ "${IMG}" != "${ORIGINAL_IMG}" ] && grep -rq -- "${ORIGINAL_IMG}" /tmp/bundle/; then \
+        echo "ERROR: image reference ${ORIGINAL_IMG} still present after substitution"; exit 1; \
+    fi && \
+    if ! grep -rq -- "${IMG}" /tmp/bundle/; then \
+        echo "ERROR: expected image reference ${IMG} not found after substitution"; exit 1; \
+    fi && \
+    echo "Image references replaced"
+
 FROM scratch
 
 # Core bundle labels.
@@ -16,9 +37,10 @@ LABEL operators.operatorframework.io.test.mediatype.v1=scorecard+v1
 LABEL operators.operatorframework.io.test.config.v1=tests/scorecard/
 
 # Copy files to locations specified by labels.
-COPY bundle/manifests /manifests/
-COPY bundle/metadata /metadata/
-COPY bundle/tests/scorecard /tests/scorecard/
+COPY --from=builder --chown=1001:0 /tmp/bundle/manifests /manifests/
+COPY --from=builder --chown=1001:0 /tmp/bundle/metadata /metadata/
+COPY --from=builder --chown=1001:0 /tmp/bundle/tests/scorecard /tests/scorecard/
+USER 1001:0
 
 # Labels from hack/patch-bundle-dockerfile.sh
 LABEL com.redhat.component="VCF Migration Operator"

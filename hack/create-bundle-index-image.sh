@@ -50,15 +50,15 @@ trap 'rm -rf "$workdir"' EXIT
 source_dir="$workdir/source"
 bundle_dir="$workdir/bundle-image"
 mkdir -p "$source_dir/hack" "$bundle_dir"
-cp -R api assets bundle cmd config internal test vendor Makefile PROJECT go.mod go.sum tools.go "$source_dir/"
+cp -R api assets bundle bundle.Dockerfile cmd config internal test vendor Makefile PROJECT go.mod go.sum tools.go "$source_dir/"
 cp hack/patch-bundle-dockerfile.sh "$source_dir/hack/"
-bundle_args=(IMG="$operator_image" VERSION="$version" LOCALBIN="$localbin")
+bundle_args=(VERSION="$version" LOCALBIN="$localbin")
 if [[ ${OPERATOR_SDK:-} == */* && $OPERATOR_SDK != /* ]]; then
     bundle_args+=(OPERATOR_SDK="$PWD/$OPERATOR_SDK")
 fi
 "$make_command" -C "$source_dir" bundle "${bundle_args[@]}"
 mv "$source_dir/bundle" "$source_dir/bundle.Dockerfile" "$bundle_dir/"
-"${container_tool[@]}" build -f "$bundle_dir/bundle.Dockerfile" -t "$bundle_image" "$bundle_dir"
+"${container_tool[@]}" build --build-arg IMG="$operator_image" -f "$bundle_dir/bundle.Dockerfile" -t "$bundle_image" "$bundle_dir"
 "${container_tool[@]}" push "$bundle_image"
 
 catalog_dir="$workdir/catalog"

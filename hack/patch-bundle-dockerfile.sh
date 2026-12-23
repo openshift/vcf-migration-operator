@@ -1,5 +1,14 @@
 #!/bin/bash
 
+set -euo pipefail
+
+DOCKERFILE=bundle.Dockerfile
+# Source of the builder stage: a snapshot of bundle.Dockerfile taken before
+# operator-sdk regenerates the FROM scratch stage, or the Dockerfile itself when
+# run directly. Preserving it verbatim keeps the Konflux-nudged ARG IMG and any
+# base-image updates instead of resetting them.
+SOURCE=${1:-$DOCKERFILE}
+
 # Use the Makefile's default when the helper is run directly.
 VERSION=${VERSION:-$(awk '$1 == "VERSION" && $2 == "?=" { print $3 }' Makefile)}
 if [[ -z "$VERSION" ]]; then
@@ -9,6 +18,50 @@ fi
 
 # Extract major.minor version for CPE label (e.g., 0.1.0 -> 0.1)
 MAJOR_MINOR=$(echo "$VERSION" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+
+# Preserve the builder stage verbatim: the preamble (global ARGs, etc.) plus the "FROM ... AS builder" stage, i.e. everything before "FROM scratch".
+builder=$(awk '$0 == "FROM scratch" { exit } { print }' "$SOURCE")
+if ! grep -qiE '^FROM[[:space:]].+[[:space:]]AS[[:space:]]+builder[[:space:]]*$' <<<"$builder"; then
+    echo "error: $SOURCE has no 'FROM ... AS builder' stage to preserve" >&2
+    exit 1
+fi
+
+# Reduce the regenerated Dockerfile to the operator-sdk "FROM scratch" stage so the rewrite is idempotent.
+base=$(awk '
+    FNR == NR {
+        if ($0 == "FROM scratch") { start = FNR }
+        next
+    }
+    !start { next }
+    FNR < start { next }
+    $0 == "# Labels from hack/patch-bundle-dockerfile.sh" { exit }
+    /^USER / { next }
+    {
+        sub(/^COPY --from=builder --chown=1001:0 \/tmp\/bundle\//, "COPY bundle/")
+        print
+    }
+' "$DOCKERFILE" "$DOCKERFILE")
+
+if [[ -z "$base" ]]; then
+    echo "error: $DOCKERFILE has no 'FROM scratch' stage to patch" >&2
+    exit 1
+fi
+
+# Point the COPY directives at the substituted bundle with ownership, and add the runtime user.
+base=$(awk '
+    /^COPY bundle\// {
+        sub(/^COPY bundle\//, "COPY --from=builder --chown=1001:0 /tmp/bundle/")
+        print
+        copied = 1
+        next
+    }
+    copied && !/^COPY / {
+        print "USER 1001:0"
+        copied = 0
+    }
+    { print }
+    END { if (copied) print "USER 1001:0" }
+' <<<"$base")
 
 # shellcheck disable=SC2016
 # shellcheck disable=SC1004
@@ -34,17 +87,9 @@ LABEL summary="The VCF Migration Operator automates migrating OpenShift clusters
 LABEL io.k8s.display-name="VCF Migration Operator"
 LABEL io.openshift.tags="openshift,operator,vcf,migration,vsphere"'
 
-# Remove the content of the bundle.Dockerfile starting from the line with the comment "# Labels from hack/patch-bundle-dockerfile.sh"
-if [[ "$(uname)" == "Darwin" ]]; then
-    # macOS BSD sed
-    sed -i '' '/# Labels from hack\/patch-bundle-dockerfile.sh/,$d' bundle.Dockerfile
-else
-    # Linux GNU sed
-    sed -i '/# Labels from hack\/patch-bundle-dockerfile.sh/,$d' bundle.Dockerfile
-fi
-
-# Append the content to the bundle.Dockerfile
-cat <<EOF >>bundle.Dockerfile
-
-$CONTENT
-EOF
+# Assemble the consolidated Dockerfile: builder stage, operator-sdk stage, Red Hat labels.
+{
+    printf '%s\n\n' "$builder"
+    printf '%s\n\n' "$base"
+    printf '%s\n' "$CONTENT"
+} >"$DOCKERFILE"

@@ -26,7 +26,7 @@ spec:
   - name: output-image
     value: quay.io/redhat-user-workloads/vcf-migration-operator-tenant/vcf-migration-operator-bundle-main:{{revision}}
   - name: dockerfile
-    value: bundle.konflux.Dockerfile
+    value: bundle.Dockerfile
   - name: path-context
     value: .
   - name: build-platforms
