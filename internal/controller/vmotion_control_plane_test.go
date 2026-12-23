@@ -428,6 +428,7 @@ func newHotControlPlaneFixture(t *testing.T) (*VmwareCloudFoundationMigrationRec
 	sourceOwner := vsphere.VMotionManagedObjectReference{VCenter: cleanupTestSource, Datacenter: vmotionPlanTestSourceDatacenter, Type: "ClusterComputeResource", Value: "src-cluster"}
 	targetOwner := vsphere.VMotionManagedObjectReference{VCenter: executionTestTargetVC, Datacenter: executionTestTargetDC, Type: "ClusterComputeResource", Value: "dst-cluster"}
 	vmByUUID := map[string]string{
+		strings.ToLower(m.Status.NodeMigration.Workers.Nodes[0].VMBIOSUUID): m.Status.NodeMigration.Workers.Nodes[0].Name,
 		cpUUIDs[0]: "cp-0",
 		cpUUIDs[1]: "cp-1",
 		cpUUIDs[2]: "cp-2",
@@ -1120,5 +1121,81 @@ func TestPreparingTransientAdmissionAbortsAfterTimeout(t *testing.T) {
 				t.Fatalf("node state = %s, want Aborting after Preparing timeout", state)
 			}
 		})
+	}
+}
+
+func TestHotReconcileDoesNotStarveSubmissionWithSharedReadTimeout(t *testing.T) {
+	cases := []struct {
+		name     string
+		isWorker bool
+	}{
+		{name: "worker", isWorker: true},
+		{name: "control plane", isWorker: false},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			r, m, backend := newHotControlPlaneFixture(t)
+			now := metav1.Now()
+			if tt.isWorker {
+				m.Status.NodeMigration.Workers.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.Workers.Nodes[0].StartedAt = &now
+				m.Status.NodeMigration.Workers.Succeeded = 0
+				m.Status.NodeMigration.Workers.Pending = 0
+				moveExecutionTestPodsOffWorker(t, r)
+			} else {
+				m.Status.NodeMigration.ControlPlane.Nodes[0].State = migrationv1alpha1.NodeMigrationStatePreparing
+				m.Status.NodeMigration.ControlPlane.Nodes[0].StartedAt = &now
+			}
+			if err := r.Status().Update(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			m = readExecution(t, r, m)
+
+			var submitDeadline time.Time
+			var submitBounded bool
+			backend.submit = func(ctx context.Context, _, _, _ string, _ vsphere.VMotionPlacement) (vsphere.VMotionSubmission, error) {
+				submitDeadline, submitBounded = ctx.Deadline()
+				return acknowledgedRelocation()
+			}
+
+			var err error
+			if tt.isWorker {
+				_, err = r.reconcileHotWorkers(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			} else {
+				_, err = r.reconcileHotControlPlane(context.Background(), m, backend, "operator-ns", "operator-deployment")
+			}
+			if err != nil {
+				t.Fatalf("reconcile returned error: %v", err)
+			}
+			if !submitBounded {
+				t.Fatal("Relocate submission context had no deadline")
+			}
+			remaining := time.Until(submitDeadline)
+			if remaining <= vmotionReadTimeout {
+				t.Fatalf("Relocate submission context inherited %s read timeout (remaining=%s); want action deadline > %s", vmotionReadTimeout, remaining, vmotionReadTimeout)
+			}
+		})
+	}
+}
+
+func TestRunVMotionPipelinePersistsExecutingProgress(t *testing.T) {
+	r, m, backend := newHotControlPlaneFixture(t)
+	r.VMotionBackend = backend
+	m.Status.Conditions = nil
+	m.Status.NodeMigration.Progress = vmotionPlanMessageForMode(migrationv1alpha1.VMotionModeHot)
+	if err := r.Status().Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	m = readExecution(t, r, m)
+	base := *m.Status.DeepCopy()
+
+	if _, err := r.runVMotionPipeline(context.Background(), m, base, migrationv1alpha1.MigrationStateRunning); err != nil {
+		t.Fatalf("runVMotionPipeline: %v", err)
+	}
+	got := readExecution(t, r, m)
+	const want = "Executing Hot VMotion migration"
+	if got.Status.NodeMigration.Progress != want {
+		t.Fatalf("status.nodeMigration.progress = %q, want %q", got.Status.NodeMigration.Progress, want)
 	}
 }

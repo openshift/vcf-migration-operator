@@ -37,8 +37,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) handleHotPreparingAdmissionEr
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, backend vsphere.VMotionBackend, namespace, deployment string) (ctrl.Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
-	defer cancel()
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
 	if backend == nil {
 		return wait, fmt.Errorf("reconciling Hot workers: backend is missing")
@@ -126,8 +124,10 @@ func validateHotWorkerExecution(m *migrationv1alpha1.VmwareCloudFoundationMigrat
 
 func (r *VmwareCloudFoundationMigrationReconciler) hotWorkerContext(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) context.Context {
 	return execution.WithCheck(ctx, func(checkCtx context.Context) error {
+		readCtx, cancel := context.WithTimeout(checkCtx, vmotionReadTimeout)
+		defer cancel()
 		latest := &migrationv1alpha1.VmwareCloudFoundationMigration{}
-		if err := r.permissionReader().Get(checkCtx, client.ObjectKeyFromObject(m), latest); err != nil {
+		if err := r.permissionReader().Get(readCtx, client.ObjectKeyFromObject(m), latest); err != nil {
 			return err
 		}
 		if !sameVMotionExecution(m, latest) || !canClaimVMotionAction(latest, m) || !sameVMotionRoleStates(latest.Status.NodeMigration, m.Status.NodeMigration) {
@@ -140,10 +140,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) hotWorkerContext(ctx context.
 func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend, namespace, deployment string) (ctrl.Result, error) {
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
 	manager := openshift.NewNodeMigrationManager(r.KubeClient)
-	if err := manager.Cordon(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID); err != nil {
+	cordonCtx, cordonCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	err := manager.Cordon(cordonCtx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID)
+	cordonCancel()
+	if err != nil {
 		return wait, err
 	}
-	drained, err := manager.Drain(ctx, n.Name, n.NodeUID)
+	drainCtx, drainCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	drained, err := manager.Drain(drainCtx, n.Name, n.NodeUID)
+	drainCancel()
 	if err != nil || !drained {
 		return wait, err
 	}
@@ -152,7 +157,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
 		return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 	}
-	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
+	reDrainCtx, reDrainCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	drained, err = manager.Drain(reDrainCtx, n.Name, n.NodeUID)
+	reDrainCancel()
 	if err != nil || !drained {
 		return wait, err
 	}

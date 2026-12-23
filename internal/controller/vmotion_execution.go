@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -258,6 +259,11 @@ func sameVMotionAction(a, b *migrationv1alpha1.NodeMigrationAction) bool {
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) persistVMotionSubmission(ctx context.Context, expected *migrationv1alpha1.VmwareCloudFoundationMigration, result vsphere.VMotionSubmission, submitErr error) error {
+	if submitErr != nil {
+		a := expected.Status.NodeMigration.ActiveAction
+		klog.FromContext(ctx).Error(submitErr, "VMotion action submission failed",
+			"actionID", a.ActionID, "kind", a.Kind, "node", a.NodeName, "ownerVCenter", a.OwnerVCenter, "resultState", result.State)
+	}
 	return r.updateVMotionExecution(ctx, expected, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
 		s := latest.Status.NodeMigration
 		a := s.ActiveAction

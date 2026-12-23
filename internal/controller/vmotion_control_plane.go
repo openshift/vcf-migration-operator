@@ -55,8 +55,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 	}
 
 	if !isConditionComplete(migration, migrationv1alpha1.ConditionInfrastructurePrepared) {
-		if migration.Status.NodeMigration != nil {
-			migration.Status.NodeMigration.Progress = "Executing Hot VMotion migration"
+		if err := r.persistVMotionProgress(ctx, migration, "Executing Hot VMotion migration"); err != nil {
+			return ctrl.Result{}, err
 		}
 		util.SetCondition(migration, migrationv1alpha1.ConditionInfrastructurePrepared, metav1.ConditionTrue, migrationv1alpha1.ReasonCompleted, "VMotion plan frozen and validated")
 		if r.Recorder != nil {
@@ -146,6 +146,23 @@ func (r *VmwareCloudFoundationMigrationReconciler) runVMotionPipeline(ctx contex
 	}
 	log.Info("VMotion migration complete")
 	return ctrl.Result{}, nil
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) persistVMotionProgress(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, progress string) error {
+	if migration.Status.NodeMigration == nil || migration.Status.NodeMigration.Progress == progress {
+		return nil
+	}
+	if err := r.updateVMotionExecution(ctx, migration, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
+		if latest.Status.NodeMigration == nil || latest.Status.NodeMigration.Progress == progress {
+			return false, nil
+		}
+		latest.Status.NodeMigration.Progress = progress
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	migration.Status.NodeMigration.Progress = progress
+	return nil
 }
 
 func allHotWorkersSucceeded(s *migrationv1alpha1.NodeMigrationStatus) bool {
@@ -242,8 +259,6 @@ func nextHotControlPlane(s *migrationv1alpha1.NodeMigrationStatus) (*migrationv1
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotControlPlane(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, backend vsphere.VMotionBackend, namespace, deployment string) (ctrl.Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
-	defer cancel()
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
 	if backend == nil {
 		return wait, fmt.Errorf("reconciling Hot control plane: backend is missing")
@@ -323,17 +338,24 @@ func (r *VmwareCloudFoundationMigrationReconciler) admitHotControlPlane(ctx cont
 func (r *VmwareCloudFoundationMigrationReconciler) relocateHotControlPlane(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend, namespace, deployment string) (ctrl.Result, error) {
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
 	manager := openshift.NewNodeMigrationManager(r.KubeClient)
-	if err := manager.Cordon(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID); err != nil {
+	cordonCtx, cordonCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	err := manager.Cordon(cordonCtx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID)
+	cordonCancel()
+	if err != nil {
 		return wait, err
 	}
-	drained, err := manager.Drain(ctx, n.Name, n.NodeUID)
+	drainCtx, drainCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	drained, err := manager.Drain(drainCtx, n.Name, n.NodeUID)
+	drainCancel()
 	if err != nil || !drained {
 		return wait, err
 	}
 	if err := r.admitHotControlPlane(ctx, m, n, backend, namespace, deployment); err != nil {
 		return wait, r.handleHotPreparingAdmissionError(ctx, m, n, err)
 	}
-	drained, err = manager.Drain(ctx, n.Name, n.NodeUID)
+	reDrainCtx, reDrainCancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	drained, err = manager.Drain(reDrainCtx, n.Name, n.NodeUID)
+	reDrainCancel()
 	if err != nil || !drained {
 		return wait, err
 	}
@@ -351,6 +373,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotControlPlane(ctx c
 // validateVMotionNodeRoles during planning); SingleReplica, DualReplica,
 // compact, and External topologies are out of scope.
 func (r *VmwareCloudFoundationMigrationReconciler) checkControlPlaneHealth(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
+	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	defer cancel()
 	s := m.Status.NodeMigration
 	if s == nil || s.ControlPlane == nil || len(s.ControlPlane.Nodes) != 3 {
 		return fmt.Errorf("checking control-plane health: expected exactly 3 frozen control-plane nodes")
