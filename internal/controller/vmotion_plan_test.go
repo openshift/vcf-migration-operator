@@ -3,17 +3,21 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
+	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	configfake "github.com/openshift/client-go/config/clientset/versioned/fake"
 	machinefake "github.com/openshift/client-go/machine/clientset/versioned/fake"
+	mcfgfake "github.com/openshift/client-go/machineconfiguration/clientset/versioned/fake"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -515,7 +519,7 @@ func assertVMotionNodeTargets(t *testing.T, nodes []migrationv1alpha1.NodeMigrat
 		if progress.NodeUID == "" || progress.ProviderID == "" || progress.VMBIOSUUID == "" || progress.SourceInventoryPath == "" || progress.RequestedMode != migrationv1alpha1.VMotionModeHot {
 			t.Fatalf("Node %q frozen identity = %+v, want Node/VM IDs and Hot mode", progress.Name, progress)
 		}
-		if progress.TargetFailureDomain != "target-fd" || progress.TargetResourcePool != "/TargetDC/host/TargetCluster/Resources" ||
+		if progress.TargetFailureDomain != "target-fd" || progress.TargetDatacenter != executionTestTargetDC || progress.TargetResourcePool != "/TargetDC/host/TargetCluster/Resources" ||
 			progress.TargetDatastore != "/TargetDC/datastore/TargetDS" || progress.TargetNetwork != "/TargetDC/network/VM Network" {
 			t.Fatalf("Node %q target placement = %+v, want frozen FD/pool/datastore/network", progress.Name, progress)
 		}
@@ -894,8 +898,8 @@ func TestVMotionInventoryUsesLiveServerSpelling(t *testing.T) {
 			}
 			r := &VmwareCloudFoundationMigrationReconciler{KubeClient: fakekube.NewClientset(secret)}
 			_, err = r.listVMotionVMInventory(context.Background(), sourceVC, connectionServer, nil, nil)
-			if err == nil || !strings.Contains(err.Error(), "tls: failed to verify certificate") {
-				t.Fatalf("listVMotionVMInventory error = %v, want live credentials accepted followed by untrusted TLS rejection", err)
+			if err != nil && strings.Contains(err.Error(), "failed to verify certificate") {
+				t.Fatalf("listVMotionVMInventory error = %v, want insecure session accepting the live server certificate like the rest of the operator", err)
 			}
 			select {
 			case name := <-helloNames:
@@ -912,8 +916,13 @@ func TestVMotionInventoryUsesLiveServerSpelling(t *testing.T) {
 	}
 }
 
-func TestVMotionInventoryRejectsUntrustedSourceCertificate(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+// The operator-wide TLS policy for vCenter sessions skips certificate
+// verification (see util.GetVSphereSession); VMotion inventory must not be
+// stricter than every other source/destination connection or CI vCenters
+// with untrusted certificates can never be inventoried.
+func TestVMotionInventoryAcceptsUntrustedSourceCertificate(t *testing.T) {
+	var reached atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
 	defer server.Close()
 	serverName := strings.TrimPrefix(server.URL, "https://")
 	secret := &corev1.Secret{
@@ -931,8 +940,11 @@ func TestVMotionInventoryRejectsUntrustedSourceCertificate(t *testing.T) {
 		nil,
 		[]string{"11111111-1111-4111-8111-111111111111"},
 	)
-	if err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") {
-		t.Fatalf("listVMotionVMInventory error = %v, want untrusted TLS certificate rejection", err)
+	if err != nil && strings.Contains(err.Error(), "certificate signed by unknown authority") {
+		t.Fatalf("listVMotionVMInventory error = %v, want insecure session accepting the untrusted source certificate", err)
+	}
+	if !reached.Load() {
+		t.Fatal("inventory never reached the untrusted TLS endpoint")
 	}
 }
 
@@ -1151,6 +1163,145 @@ func TestBuildVMotionPlanRejectsMissingOrAmbiguousVM(t *testing.T) {
 	}
 	if got := status.Workers.Nodes[0].TargetResourcePool; got != "/TargetDC/host/TargetCluster/Resources" {
 		t.Fatalf("derived target resource pool = %q, want the compute cluster root pool", got)
+	}
+}
+
+func TestEffectiveVMotionNetwork(t *testing.T) {
+	tests := []struct {
+		name string
+		dc   string
+		net  string
+		want string
+	}{
+		{name: "bare network name", dc: "cidatacenter-1", net: "ci-vlan-1279", want: "/cidatacenter-1/network/ci-vlan-1279"},
+		{name: "already full inventory path", dc: "TargetDC", net: "/TargetDC/network/VM Network", want: "/TargetDC/network/VM Network"},
+		{name: "empty network", dc: "TargetDC", net: "", want: ""},
+		{name: "empty datacenter", dc: "", net: "ci-vlan-1279", want: "ci-vlan-1279"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := effectiveVMotionNetwork(tt.dc, tt.net); got != tt.want {
+				t.Fatalf("effectiveVMotionNetwork(%q, %q) = %q, want %q", tt.dc, tt.net, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildVMotionPlanNormalizesBareTargetNetwork(t *testing.T) {
+	migration := newVMotionPlanMigration()
+	migration.Spec.FailureDomains[0].Topology.Networks = []string{"ci-vlan-1279"}
+	sourceVC := configv1.VSpherePlatformVCenterSpec{Server: "source.example.com", Datacenters: []string{"SourceDC"}}
+	sourceFD := configv1.VSpherePlatformFailureDomainSpec{
+		Name: "source-fd", Server: "source.example.com",
+		Topology: configv1.VSpherePlatformTopology{Datacenter: "SourceDC", ComputeCluster: "/SourceDC/host/SourceCluster"},
+	}
+	mapping := []migrationv1alpha1.FailureDomainMapping{{Source: "source-fd", Destination: "target-fd"}}
+	owner := vsphere.VMotionManagedObjectReference{VCenter: "source.example.com", Datacenter: "SourceDC", Type: "ClusterComputeResource", Value: "domain-c1"}
+	identity := vmotionNodeIdentity{
+		node:     newVMotionPlanNode("worker-0", "worker", "vsphere://42010203-0405-0607-0809-0a0b0c0d0e0f", "node-uid-1", false),
+		role:     vmotionWorkerRole,
+		biosUUID: "42010203-0405-0607-0809-0a0b0c0d0e0f",
+	}
+	vm := vsphere.VMotionVM{
+		BIOSUUID: "42010203-0405-0607-0809-0a0b0c0d0e0f", InventoryPath: "/SourceDC/vm/worker-0",
+		NetworkAdapterCount: 1, ResourcePoolOwner: owner,
+		ResourcePoolRef: vsphere.VMotionManagedObjectReference{VCenter: "source.example.com", Datacenter: "SourceDC", Type: "ResourcePool", Value: "resgroup-1"},
+	}
+	status, err := buildVMotionPlan(migration, &sourceVC, "target.example.com", []configv1.VSpherePlatformFailureDomainSpec{sourceFD}, mapping, migration.Spec.FailureDomains, []vmotionNodeIdentity{identity}, vsphere.VMotionInventory{VMs: []vsphere.VMotionVM{vm}, SourceFailureDomainReferences: map[string]vsphere.VMotionManagedObjectReference{"source-fd": owner}})
+	if err != nil {
+		t.Fatalf("buildVMotionPlan: %v", err)
+	}
+	if got := status.Workers.Nodes[0].TargetNetwork; got != "/TargetDC/network/ci-vlan-1279" {
+		t.Fatalf("TargetNetwork = %q, want %q", got, "/TargetDC/network/ci-vlan-1279")
+	}
+	migration.Status.NodeMigration = status
+	if err := validateFrozenHotWorkerDestination(migration, &status.Workers.Nodes[0]); err != nil {
+		t.Fatalf("validateFrozenHotWorkerDestination: %v", err)
+	}
+}
+
+func TestVMotionPlanningRetriesWhileMachineConfigPoolsUpdating(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	h.reconciler.MachineConfigClient = mcfgfake.NewSimpleClientset(
+		&mcfgv1.MachineConfigPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "master"},
+			Status: mcfgv1.MachineConfigPoolStatus{Conditions: []mcfgv1.MachineConfigPoolCondition{
+				{Type: mcfgv1.MachineConfigPoolUpdated, Status: corev1.ConditionFalse},
+				{Type: mcfgv1.MachineConfigPoolUpdating, Status: corev1.ConditionTrue},
+			}},
+		},
+		&mcfgv1.MachineConfigPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker"},
+			Status: mcfgv1.MachineConfigPoolStatus{Conditions: []mcfgv1.MachineConfigPoolCondition{
+				{Type: mcfgv1.MachineConfigPoolUpdated, Status: corev1.ConditionTrue},
+				{Type: mcfgv1.MachineConfigPoolUpdating, Status: corev1.ConditionFalse},
+			}},
+		},
+	)
+
+	// First reconcile records the failure-domain mapping.
+	h.reconcile(t)
+	// Second reconcile must retry without freezing while master MCP is Updating.
+	_, err := h.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: h.key})
+	if err == nil || !strings.Contains(err.Error(), "MachineConfigPools are not converged") {
+		t.Fatalf("Reconcile err = %v, want MachineConfigPools convergence retry", err)
+	}
+	if err := h.apiClient.Get(context.Background(), h.key, h.migration); err != nil {
+		t.Fatal(err)
+	}
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan while MachineConfigPool was Updating")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonRetrying {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Retrying", cond)
+	}
+}
+
+func TestVMotionPlanningBlocksOnVSphereCSIPersistentVolumes(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vsphere-pv-1"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: "csi.vsphere.vmware.com", VolumeHandle: "vol-1"},
+			},
+		},
+	}
+	if _, err := h.kubeClient.CoreV1().PersistentVolumes().Create(context.Background(), pv, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(t) // records mapping
+	h.reconcile(t) // attempts freeze
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan despite vSphere CSI PersistentVolume")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonFailed || !strings.Contains(cond.Message, "vsphere-pv-1") {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Failed naming vsphere-pv-1", cond)
+	}
+}
+
+type failingStorageCheckController struct {
+	noopStorageController
+	err error
+}
+
+func (f failingStorageCheckController) CheckStorageManagement(context.Context, bool) (string, error) {
+	return "", f.err
+}
+
+func TestVMotionPlanningBlocksOnManagedStorageDriver(t *testing.T) {
+	h := newVMotionPlanHarness(t)
+	h.reconciler.StorageController = failingStorageCheckController{err: fmt.Errorf("vSphere CSI driver is still Managed")}
+	h.reconcile(t) // records mapping
+	h.reconcile(t) // attempts freeze
+	if h.migration.Status.NodeMigration != nil {
+		t.Fatal("froze VMotion plan despite managed CSI driver")
+	}
+	cond := apimeta.FindStatusCondition(h.migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != migrationv1alpha1.ReasonFailed || !strings.Contains(cond.Message, "Managed") {
+		t.Fatalf("InfrastructurePrepared = %+v, want False/Failed naming Managed CSI driver", cond)
 	}
 }
 

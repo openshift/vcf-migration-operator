@@ -249,16 +249,18 @@ func main() {
 	)
 
 	if err := (&controller.VmwareCloudFoundationMigrationReconciler{
-		Client:              mgr.GetClient(),
-		APIReader:           mgr.GetAPIReader(),
-		Scheme:              mgr.GetScheme(),
-		KubeClient:          kubeClient,
-		ConfigClient:        cfgClient,
-		MachineClient:       machClient,
-		MachineConfigClient: machineConfigClient,
-		DynamicClient:       dynClient,
-		Recorder:            recorder,
-		StorageController:   storageController,
+		Client:                 mgr.GetClient(),
+		APIReader:              mgr.GetAPIReader(),
+		Scheme:                 mgr.GetScheme(),
+		KubeClient:             kubeClient,
+		ConfigClient:           cfgClient,
+		MachineClient:          machClient,
+		MachineConfigClient:    machineConfigClient,
+		DynamicClient:          dynClient,
+		Recorder:               recorder,
+		StorageController:      storageController,
+		OperatorNamespace:      os.Getenv("POD_NAMESPACE"),
+		OperatorDeploymentName: os.Getenv("OPERATOR_DEPLOYMENT_NAME"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VmwareCloudFoundationMigration")
 		os.Exit(1)

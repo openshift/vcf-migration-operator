@@ -95,11 +95,13 @@ PR 1 and PR #219 both change API types and generated CRD/bundle artifacts. Coord
 
 **Files:** `internal/controller/execution.go`, new `internal/controller/vmotion_execution.go` and focused tests, and `api/v1alpha1/` only if an agreed status gap is found.
 
-- [ ] Implement conflict-safe, identity-bound action claims and status merging using CR UID plus execution/plan/action IDs. A stale writer must not replace a newer action or terminal result.
-- [ ] Separate permission to submit a new mutation from permission to observe and persist an existing action result; keep pause/generation changes from losing an in-flight result without authorizing new actions.
-- [ ] Record shutdown, relocation, and power-on outcomes independently. Keep a claim without task reference uncertain; never resubmit it automatically. Scope every task reference to its owning vCenter.
-- [ ] Implement pause A, bounded deadlines, late-completion observation, restart/leader-takeover handling, action-bound recovery acknowledgement, and deletion handoff without creating an unbounded journal or separate workflow service.
-- [ ] Test claim/call/task-persistence crash windows, competing reconciles/resourceVersion conflicts, stale writers, pause before/after claim, restart with unknown submission, timeout plus late completion, stale recovery requests, and relocation success plus later power-on failure. Assert no blind duplicate submission and no recovery bypass of pause.
+- [x] Implement conflict-safe, identity-bound action claims and status merging using CR UID plus execution/plan/action IDs. A stale writer must not replace a newer action or terminal result.
+- [x] Separate permission to submit a new mutation from permission to observe and persist an existing action result; keep pause/generation changes from losing an in-flight result without authorizing new actions.
+- [x] Record shutdown, relocation, and power-on outcomes independently. Keep a claim without task reference uncertain; never resubmit it automatically. Scope every task reference to its owning vCenter.
+- [x] Implement pause A, bounded deadlines, late-completion observation, restart/leader-takeover handling, action-bound recovery acknowledgement, and deletion handoff without creating an unbounded journal or separate workflow service.
+- [x] Test claim/call/task-persistence crash windows, competing reconciles/resourceVersion conflicts, stale writers, pause before/after claim, restart with unknown submission, timeout plus late completion, stale recovery requests, and relocation success plus later power-on failure. Assert no blind duplicate submission and no recovery bypass of pause.
+
+Implementation details and boundaries: [`docs/dev/vmotion-execution.md`](../../dev/vmotion-execution.md), tracked under SPLAT-2703. The tested action component does not enable production submissions. Recovery requires the later read-only evidence verifier, including claimant quiescence; six-hour action deadlines retain a qualification TODO.
 
 **Merge gate:** Fake-backend failures and conflict tests prove at-most-one acknowledged submission attempt; observation/recovery never implies replay permission.
 
@@ -121,6 +123,21 @@ PR 1 and PR #219 both change API types and generated CRD/bundle artifacts. Coord
 
 **Depends on:** PR 1 and PR 2 frozen source/destination identity.
 
+**Current implementation scope (user direction):** Target live-lab OCP versions
+4.20 through 5.1. This is a qualification target, not a claim of verified support.
+Retain the current branch and prerequisite commits. Author tests as useful, but
+do not execute tests; run lint and build. Keep unrelated working-tree edits.
+
+**Previously deferred gaps (subsequently authorized and fixed in `d58a768a1`):**
+
+- Same-name failure-domain configuration/topology collisions now reject before preparation writes, including the configuration-present fast path.
+- Readiness now requires nonzero CCM/CCM-operator/KCM groups; CCM selector variants aggregate. Optional storage/CSI absence still requires normal management-state admission. Selector coverage needs live qualification.
+
+The checklist below remains the full PR 5 acceptance boundary. Static fixes do
+not satisfy its reload/runtime qualification gate: preparation/availability lab
+checks may proceed, but do not infer safe migration readiness. PR 6 private
+orchestration is implemented; PRs 7–8 remain separate role/mode safety work.
+
 **Files:** `internal/controller/vmwarecloudfoundationmigration_controller.go`, existing `internal/openshift/` configuration/pod helpers and tests, `config/manager/manager.yaml`, `config/default/`, `config/rbac/`, OLM files under `config/manifests/` and `bundle/`.
 
 - [ ] Adapt `ensureMultiSiteConfigured` and existing `AddTargetVCenter` helpers to add destination credentials/vCenter/FD while retaining source entries; verify same-name FD entries match intended topology.
@@ -131,18 +148,30 @@ PR 1 and PR #219 both change API types and generated CRD/bundle artifacts. Coord
 
 **Merge gate:** Preparation retries are idempotent, readiness reflects qualified reloads, and a planned node cannot be disrupted without an eligible off-node operator replica.
 
+**Implementation record (current branch):**
+
+- Added a configuration-revision annotation checkpoint before consumer deletion; retry targets original pod UIDs with delete preconditions, never replacement UIDs. Credential revisions use Secret UID/resourceVersion, not credential values. MCO replacement readiness is observed.
+- Added `PodManager.CheckOperatorAvailability` for matching PDB admission, owned off-node Ready operator replica and Ready standby Node. This primitive is not wired to node disruption; PR 6 owns that integration.
+- Configured two replicas, required cross-node anti-affinity, a two-node-compatible rolling update strategy and matching PDB. Regenerated direct-install RBAC and OLM bundle, adding read-only ReplicaSet/PDB access.
+- Authored checkpoint/availability tests and adapted existing multisite fixtures. No Go tests or race tests executed, per explicit user instruction.
+- `make lint`, Go manager build, `git diff --check`, direct-install Kustomize rendering and bundle generation/validation passed. Bundle validator retained missing example/minKubeVersion warnings; local SDK builder metadata is v1.42.3.
+- Both previously deferred checks are implemented. Static-pod mirror deletion and consumer reload effectiveness still need qualification. Public VMotion remains planning-only; private PR 6 orchestration now consumes preparation and availability.
+- Foundations and follow-up checks are committed locally; no live cluster changes, independent review or pushes. Tests remain unexecuted. This is not satisfaction of the full PR 5 runtime merge gate. See `docs/dev/preparation-availability.md`.
+
 ## PR 6 — Hot worker orchestration
 
 **Depends on:** PRs 2–5.
 
 **Files:** new `internal/controller/vmotion_workflow.go` and focused tests; reuse existing OpenShift drain/cordon helpers only after checking their mutation guards.
 
-- [ ] Implement workers-only Hot flow in stable order: protected drain → fresh admission/recheck → durable claim → relocate → verify destination VM identity/placement → fresh Node identity/heartbeat recovery → restore only migration-owned scheduling changes.
-- [ ] Enforce one workflow/action in flight cluster-wide and keep the CR execution/plan frozen across restart and pause.
-- [ ] Keep control-plane nodes and Cold-only operations blocked in this PR. Do not enable the full VMotion selector before PR 7 and PR 8 satisfy the selected mode's entire worker/control-plane contract.
+- [x] Implement private workers-only Hot flow in stable order: protected drain → fresh admission/recheck → durable claim → relocate → verify destination VM identity/placement → fresh Node identity/heartbeat recovery → restore only migration-owned scheduling changes.
+- [x] Implement single workflow/action admission and frozen execution guards. Restart/pause cases are authored, not runtime-qualified.
+- [x] Keep control-plane nodes and Cold-only operations blocked in this PR. Public VMotion selector stays planning-only; no production caller of the private worker workflow is installed.
 - [ ] Test PDB refusal, pause at each boundary, leader restart, identity drift, stale Ready/no fresh heartbeat, original cordon preservation, and assert Hot never calls shutdown or power-off.
 
-**Merge gate:** Worker Hot orchestration is safe under tests but remains unavailable as a supported end-to-end mode until control-plane and release gates are met.
+**Implementation record:** Private Hot worker orchestration, terminal-success handoff, typed eviction, repeated health/ownership/feasibility admission, destination verification and post-relocation Lease recovery are implemented. See `docs/dev/hot-worker-workflow.md`. Lint/build/packaging are checked; tests are authored but not executed by user instruction.
+
+**Merge gate (not satisfied by static validation):** Worker Hot orchestration must be safe under tests and remains unavailable as a supported end-to-end mode until control-plane and release gates are met.
 
 ## PR 7 — Control-plane safety and orchestration
 

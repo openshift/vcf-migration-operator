@@ -912,7 +912,7 @@ spec:
                         format: int32
                         type: integer
                       inProgress:
-                        description: inProgress is nodes in Preparing, Migrating,
+                        description: inProgress is nodes in Preparing, Aborting, Migrating,
                           or WaitingForNode.
                         format: int32
                         type: integer
@@ -1064,6 +1064,25 @@ spec:
                                 When set, it must be non-empty and at most 512 characters.
                               maxLength: 512
                               minLength: 1
+                              type: string
+                            recoveryLeaseRenewTime:
+                              description: |-
+                                recoveryLeaseRenewTime is the post-relocation baseline; success requires
+                                a strictly later renewal from the same Lease and preserved Node identity.
+                              format: date-time
+                              type: string
+                            recoveryLeaseUID:
+                              description: |-
+                                recoveryLeaseUID binds recovery to the Lease observed after relocation.
+                                Replacing the Lease does not establish continuity for the frozen Node.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            recoveryStartedAt:
+                              description: |-
+                                recoveryStartedAt bounds recovery waiting independently of placement/Lease
+                                observation and preserves microsecond precision across status writes.
+                              format: date-time
                               type: string
                             relocationOutcome:
                               description: relocationOutcome remains intact when a
@@ -1267,10 +1286,18 @@ spec:
                               enum:
                               - Pending
                               - Preparing
+                              - Aborting
                               - Migrating
                               - WaitingForNode
                               - Succeeded
                               - Failed
+                              type: string
+                            targetDatacenter:
+                              description: |-
+                                targetDatacenter is the frozen destination datacenter. When set, it must
+                                be non-empty and at most 253 characters. VMotion claims require this field.
+                              maxLength: 253
+                              minLength: 1
                               type: string
                             targetDatastore:
                               description: |-
@@ -1523,7 +1550,7 @@ spec:
                         format: int32
                         type: integer
                       inProgress:
-                        description: inProgress is nodes in Preparing, Migrating,
+                        description: inProgress is nodes in Preparing, Aborting, Migrating,
                           or WaitingForNode.
                         format: int32
                         type: integer
@@ -1675,6 +1702,25 @@ spec:
                                 When set, it must be non-empty and at most 512 characters.
                               maxLength: 512
                               minLength: 1
+                              type: string
+                            recoveryLeaseRenewTime:
+                              description: |-
+                                recoveryLeaseRenewTime is the post-relocation baseline; success requires
+                                a strictly later renewal from the same Lease and preserved Node identity.
+                              format: date-time
+                              type: string
+                            recoveryLeaseUID:
+                              description: |-
+                                recoveryLeaseUID binds recovery to the Lease observed after relocation.
+                                Replacing the Lease does not establish continuity for the frozen Node.
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            recoveryStartedAt:
+                              description: |-
+                                recoveryStartedAt bounds recovery waiting independently of placement/Lease
+                                observation and preserves microsecond precision across status writes.
+                              format: date-time
                               type: string
                             relocationOutcome:
                               description: relocationOutcome remains intact when a
@@ -1878,10 +1924,18 @@ spec:
                               enum:
                               - Pending
                               - Preparing
+                              - Aborting
                               - Migrating
                               - WaitingForNode
                               - Succeeded
                               - Failed
+                              type: string
+                            targetDatacenter:
+                              description: |-
+                                targetDatacenter is the frozen destination datacenter. When set, it must
+                                be non-empty and at most 253 characters. VMotion claims require this field.
+                              maxLength: 253
+                              minLength: 1
                               type: string
                             targetDatastore:
                               description: |-

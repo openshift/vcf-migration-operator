@@ -49,6 +49,9 @@ type VMotionPlacement struct {
 	Datastore string
 	// Network is the selected destination network path.
 	Network string
+	// Folder is the optional destination VM folder inventory path. When empty,
+	// cross-vCenter relocation uses the destination datacenter's root VM folder.
+	Folder string
 }
 
 // VMotionTaskReference scopes a task ID to the vCenter that created it.
@@ -122,11 +125,18 @@ type VMotionTaskObservation struct {
 // controller may observe and persist the result of an already-claimed action
 // across pause or generation changes, bound to the same CR UID, execution ID,
 // and action ID. That permission never authorizes a new mutation.
+// Implementations must honor context cancellation so a bounded observation can
+// return control to reconciliation, including deletion handoff.
 type VMotionReadOnlyBackend interface {
 	// ListVMotionVMInventory resolves source compute-resource references and performs a read-only BIOS-UUID search in one datacenter.
 	ListVMotionVMInventory(ctx context.Context, vcenter, datacenter string, sourceFailureDomains []VMotionSourceFailureDomain, biosUUIDs []string) (VMotionInventory, error)
 	// CheckRelocate performs a read-only native feasibility check for the exact frozen placement.
 	CheckRelocate(ctx context.Context, sourceVCenter, sourceDatacenter, biosUUID string, target VMotionPlacement) (VMotionCheckResult, error)
+	// CheckColdReadiness performs read-only pre-shutdown Cold VMotion checks:
+	// powered-on source identity, running VMware Tools for graceful guest shutdown,
+	// source shutdown/ColdMigrate rights, and exact destination placement/trust/rights
+	// without running a powered-on CheckRelocate_Task as a Cold pass/fail gate.
+	CheckColdReadiness(ctx context.Context, sourceVCenter, sourceDatacenter, biosUUID string, target VMotionPlacement) error
 	// InspectVM performs a read-only post-operation identity, host and power-state observation.
 	InspectVM(ctx context.Context, vcenter, datacenter, biosUUID string) (VMotionVM, error)
 	// ObserveTask performs a read-only lookup within ownerVCenter; task IDs are never global.
@@ -138,6 +148,9 @@ type VMotionReadOnlyBackend interface {
 // submission is represented as VMotionSubmissionUnknown and never authorizes a
 // retry. A returned task reference carries the vCenter that created it; an
 // ordinary error must indicate that submission was definitely rejected.
+// Implementations must honor context cancellation before initiating an external
+// request, including after internal waits; an expired claim cannot submit later.
+// Cancellation does not establish external inactivity for a request already sent.
 type VMotionMutationBackend interface {
 	// ShutdownGuest requests only graceful guest shutdown and returns no task reference.
 	ShutdownGuest(ctx context.Context, vcenter, datacenter, biosUUID string) (VMotionSubmission, error)

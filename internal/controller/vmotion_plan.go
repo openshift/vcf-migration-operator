@@ -31,11 +31,13 @@ const (
 	vmotionControlPlaneRole  = "control-plane"
 	vmotionMachineAnnotation = "machine.openshift.io/machine"
 
-	vmotionPlanFrozenMessage = "VMotion plan frozen; VM actions remain disabled pending the remaining safety stages"
+	vmotionPlanFrozenMessage = "VMotion plan frozen; ready to execute when spec.state is set to Running"
 	// vmotionPlanSteadyStateRequeue spaces out post-freeze drift checks: each one
 	// repeats a full vCenter login and datacenter inventory.
 	vmotionPlanSteadyStateRequeue = 5 * time.Minute
 )
+
+var errVMotionSourceNotInInfrastructure = fmt.Errorf("no Infrastructure entry matches the frozen source")
 
 func hasVMotionSelection(migration *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
 	return migration.Spec.NodeMigration != nil &&
@@ -119,6 +121,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileVMotionWorkflow(ctx 
 	if state == migrationv1alpha1.MigrationStateRunning {
 		if err := r.markMigrationStarted(ctx, migration, baseStatus); err != nil {
 			return ctrl.Result{}, err
+		}
+		if r.canRunVMotionExecutionStages(migration, state) {
+			return r.runVMotionPipeline(ctx, migration, baseStatus, state)
 		}
 	}
 
@@ -255,6 +260,26 @@ func (r *VmwareCloudFoundationMigrationReconciler) freezeVMotionPlan(ctx context
 	if err := machineAPI.validate(identities); err != nil {
 		return r.blockVMotionPlan(ctx, migration, baseStatus, err.Error())
 	}
+	if migration.Spec.MigrateStorage {
+		return r.blockVMotionPlan(ctx, migration, baseStatus, "planning VMotion: storage migration integration is not supported in this stage")
+	}
+	if err := checkNoVSphereCSIPersistentVolumes(ctx, r.KubeClient); err != nil {
+		return r.blockVMotionPlan(ctx, migration, baseStatus, err.Error())
+	}
+	if r.StorageController != nil {
+		if _, err := r.StorageController.CheckStorageManagement(ctx, false); err != nil {
+			return r.blockVMotionPlan(ctx, migration, baseStatus, err.Error())
+		}
+	}
+	if r.MachineConfigClient != nil {
+		converged, poolSummary, err := openshift.NewMachineConfigPoolManager(r.MachineConfigClient).CheckPoolsConverged(ctx)
+		if err != nil {
+			return r.retryVMotionPlan(ctx, migration, baseStatus, err)
+		}
+		if !converged {
+			return r.retryVMotionPlan(ctx, migration, baseStatus, newTransientError(fmt.Errorf("planning VMotion: MachineConfigPools are not converged (%s)", formatPoolConvergenceBlockers(poolSummary))))
+		}
+	}
 	biosUUIDs := make([]string, 0, len(identities))
 	for i := range identities {
 		biosUUIDs = append(biosUUIDs, identities[i].biosUUID)
@@ -303,6 +328,16 @@ func (r *VmwareCloudFoundationMigrationReconciler) freezeVMotionPlan(ctx context
 	if migration.Status.NodeMigration != nil {
 		if err := validateVMotionPlanStability(migration.Status.NodeMigration, candidate); err != nil {
 			return r.blockVMotionPlan(ctx, migration, baseStatus, err.Error())
+		}
+		for _, role := range []*migrationv1alpha1.RoleMigrationStatus{migration.Status.NodeMigration.Workers, migration.Status.NodeMigration.ControlPlane} {
+			if role == nil {
+				continue
+			}
+			for i := range role.Nodes {
+				if role.Nodes[i].TargetDatacenter == "" {
+					role.Nodes[i].TargetDatacenter = vmotionActionNode(candidate, role.Nodes[i].Name).TargetDatacenter
+				}
+			}
 		}
 		return r.progressVMotionPlan(ctx, migration, baseStatus, vmotionPlanSteadyStateRequeue)
 	}
@@ -420,7 +455,7 @@ func vmotionSourceVCenter(migration *migrationv1alpha1.VmwareCloudFoundationMigr
 		selected = &vsphereSpec.VCenters[i]
 	}
 	if selected == nil {
-		return nil, "", fmt.Errorf("resolving source vCenter %q for VMotion: no Infrastructure entry matches the frozen source", server)
+		return nil, "", fmt.Errorf("resolving source vCenter %q for VMotion: %w", server, errVMotionSourceNotInInfrastructure)
 	}
 	if selected.Server == "" {
 		return nil, "", fmt.Errorf("validating source vCenter: server must not be empty")
@@ -553,17 +588,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) listVMotionVMInventory(ctx co
 	if err != nil {
 		return vsphere.VMotionInventory{}, fmt.Errorf("getting credentials for source vCenter %s: %w", liveServer, err)
 	}
-	session, err := vsphere.NewSession(vsphereCtx, vsphere.Params{
-		Server: liveServer, Datacenter: sourceVC.Datacenters[0], Username: username, Password: password,
-	})
+	session, err := util.GetVSphereSession(vsphereCtx, liveServer, sourceVC.Datacenters[0], username, password)
 	if err != nil {
 		return vsphere.VMotionInventory{}, fmt.Errorf("connecting to source vCenter %s/%s: %w", liveServer, sourceVC.Datacenters[0], err)
 	}
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(vsphereCtx), 30*time.Second)
-		defer closeCancel()
-		session.Close(closeCtx)
-	}()
+	// Session is cache-shared via GetOrCreate; preflight's ClearSessions owns logout.
 	return vsphere.ListVMotionVMInventory(vsphereCtx, session, sourceVC.Server, sourceFailureDomains, biosUUIDs)
 }
 
@@ -590,7 +619,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 		},
 		ControlPlane: &migrationv1alpha1.RoleMigrationStatus{RequestedMode: mode},
 		Workers:      &migrationv1alpha1.RoleMigrationStatus{RequestedMode: mode},
-		Progress:     vmotionPlanFrozenMessage,
+		Progress:     vmotionPlanMessageForMode(mode),
 	}
 	fingerprintNodes := make([]vmotionFingerprintNode, 0, len(identities))
 	for i := range identities {
@@ -625,6 +654,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 		}
 		// An empty topology.resourcePool means the compute cluster's root pool.
 		resourcePool := openshift.EffectiveResourcePool(*destinationFD)
+		targetNetwork := effectiveVMotionNetwork(destinationFD.Topology.Datacenter, destinationFD.Topology.Networks[0])
 		schedulingState := migrationv1alpha1.NodeMigrationSchedulingStateSchedulable
 		if identity.node.Spec.Unschedulable {
 			schedulingState = migrationv1alpha1.NodeMigrationSchedulingStateUnschedulable
@@ -633,9 +663,9 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 		progress := migrationv1alpha1.NodeMigrationProgress{
 			Name: identity.node.Name, State: migrationv1alpha1.NodeMigrationStatePending, RequestedMode: mode,
 			VMBIOSUUID: biosUUID, NodeUID: identity.node.UID, ProviderID: identity.node.Spec.ProviderID,
-			OriginalSchedulingState: schedulingState, TargetFailureDomain: destinationFD.Name,
+			OriginalSchedulingState: schedulingState, TargetFailureDomain: destinationFD.Name, TargetDatacenter: destinationFD.Topology.Datacenter,
 			TargetResourcePool: resourcePool, TargetDatastore: destinationFD.Topology.Datastore,
-			TargetNetwork: destinationFD.Topology.Networks[0], SourceInventoryPath: vm.InventoryPath,
+			TargetNetwork: targetNetwork, SourceInventoryPath: vm.InventoryPath,
 		}
 		if identity.role == vmotionControlPlaneRole {
 			status.ControlPlane.Nodes = append(status.ControlPlane.Nodes, progress)
@@ -649,7 +679,7 @@ func buildVMotionPlan(migration *migrationv1alpha1.VmwareCloudFoundationMigratio
 			OriginalScheduling: schedulingState, TargetFailureDomain: destinationFD.Name,
 			TargetDatacenter: destinationFD.Topology.Datacenter, TargetComputeResource: destinationFD.Topology.ComputeCluster,
 			TargetResourcePool: resourcePool, TargetDatastore: destinationFD.Topology.Datastore,
-			TargetNetwork: destinationFD.Topology.Networks[0],
+			TargetNetwork: targetNetwork,
 		})
 	}
 	status.ControlPlane.Total = int32(len(status.ControlPlane.Nodes))
@@ -793,6 +823,10 @@ func frozenNodeDrift(role string, existing, candidate *migrationv1alpha1.RoleMig
 			drifted = append(drifted, fmt.Sprintf("%s Node %q was added", role, name))
 			continue
 		}
+		previousDatacenter := previous.TargetDatacenter
+		if previousDatacenter == "" {
+			previousDatacenter = node.TargetDatacenter
+		}
 		for _, field := range vmotionFieldDrift([][3]string{
 			{"node UID", string(previous.NodeUID), string(node.NodeUID)},
 			{"providerID", previous.ProviderID, node.ProviderID},
@@ -800,6 +834,7 @@ func frozenNodeDrift(role string, existing, candidate *migrationv1alpha1.RoleMig
 			{"requested mode", string(previous.RequestedMode), string(node.RequestedMode)},
 			{"original scheduling state", string(previous.OriginalSchedulingState), string(node.OriginalSchedulingState)},
 			{"target failure domain", previous.TargetFailureDomain, node.TargetFailureDomain},
+			{"target datacenter", previousDatacenter, node.TargetDatacenter},
 			{"target resource pool", previous.TargetResourcePool, node.TargetResourcePool},
 			{"target datastore", previous.TargetDatastore, node.TargetDatastore},
 			{"target network", previous.TargetNetwork, node.TargetNetwork},
@@ -828,8 +863,16 @@ func (r *VmwareCloudFoundationMigrationReconciler) retryVMotionPlan(ctx context.
 	return ctrl.Result{}, err
 }
 
+func vmotionPlanMessageForMode(mode migrationv1alpha1.VMotionMode) string {
+	return vmotionPlanFrozenMessage
+}
+
 func (r *VmwareCloudFoundationMigrationReconciler) progressVMotionPlan(ctx context.Context, migration *migrationv1alpha1.VmwareCloudFoundationMigration, baseStatus migrationv1alpha1.VmwareCloudFoundationMigrationStatus, requeue time.Duration) (ctrl.Result, error) {
-	message := vmotionPlanFrozenMessage
+	var mode migrationv1alpha1.VMotionMode
+	if migration.Status.NodeMigration != nil && migration.Status.NodeMigration.FrozenPlan != nil {
+		mode = migration.Status.NodeMigration.FrozenPlan.Mode
+	}
+	message := vmotionPlanMessageForMode(mode)
 	condition := apimeta.FindStatusCondition(migration.Status.Conditions, migrationv1alpha1.ConditionInfrastructurePrepared)
 	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != migrationv1alpha1.ReasonProgressing ||
 		condition.Message != message || condition.ObservedGeneration != migration.Generation {

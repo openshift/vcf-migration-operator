@@ -61,7 +61,27 @@ page (or, for property access, the per-property privilege on the object page).
 | `InventoryService.Tagging.ObjectAttachable` | the specific datacenter + cluster (and the VM folder — attached at `controller.go:530`, but not preflight-checked there; see "Gaps and notes") | tag attachment to those objects on vSphere 7.0.3+ |
 
 **Source vCenter:** read-only — `System.View` (datacenter existence check only,
-`r.validatePreflightVSphere`; no mutations).
+`r.validatePreflightVSphere`; no mutations) for IPI Recreate migrations.
+
+## Additional privileges for UPI Cross-vCenter VMotion
+
+When `spec.nodeMigration` selects `VMotion`, the adapter in
+`internal/vsphere/vmotion.go` checks and uses additional privileges on both
+vCenters:
+
+| Privilege | vCenter | Entity / Scope | Mode | Why |
+|---|---|---|---|---|
+| `Resource.HotMigrate` | Source | Source `VirtualMachine` | Hot | `CheckRelocate` / `RelocateVM_Task` for powered-on VMs |
+| `Resource.ColdMigrate` | Source | Source `VirtualMachine` | Cold | `CheckRelocate` / `RelocateVM_Task` for powered-off VMs |
+| `VirtualMachine.Interact.PowerOff` | Source | Source `VirtualMachine` | Cold | Graceful shutdown / power off before Cold relocation |
+| `Resource.AssignVMToPool` | Target | Target `ResourcePool` | Hot & Cold | Assign relocated VM to the destination resource pool |
+| `Datastore.AllocateSpace` | Target | Target `Datastore` | Hot & Cold | Allocate VM disk storage on the destination datastore |
+| `Network.Assign` | Target | Target `Network` | Hot & Cold | Attach relocated VM NIC to the destination portgroup |
+| `VirtualMachine.Inventory.Register` | Target | Target VM `Folder` | Hot & Cold | Register relocated VM in the destination folder |
+| `VirtualMachine.Interact.PowerOn` | Target | Relocated `VirtualMachine` | Cold | Power on relocated VM on the target vCenter |
+
+`internal/vsphere/vmotion.go` validates these via `HasUserPrivilegeOnEntities`
+before calling `CheckRelocate`, `RelocateVM_Task`, `PowerOff`, or `PowerOn`.
 
 ## Gaps and notes
 

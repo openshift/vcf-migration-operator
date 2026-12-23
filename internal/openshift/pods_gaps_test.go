@@ -100,7 +100,7 @@ func TestRestartVSpherePodsNotFoundSkips(t *testing.T) {
 func TestCheckVSpherePodsReadyNotFoundSkips(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("all namespaces not found skips all and reports ready", func(t *testing.T) {
+	t.Run("missing required namespaces block readiness", func(t *testing.T) {
 		client := fakekube.NewSimpleClientset()
 		client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pods")
@@ -110,8 +110,8 @@ func TestCheckVSpherePodsReadyNotFoundSkips(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckVSpherePodsReady: %v", err)
 		}
-		if !status.AllReady {
-			t.Error("expected AllReady=true when every namespace is skipped")
+		if status.AllReady {
+			t.Error("expected AllReady=false when required consumers are absent")
 		}
 	})
 

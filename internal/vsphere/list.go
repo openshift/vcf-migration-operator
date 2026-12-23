@@ -28,12 +28,22 @@ type VMotionVM struct {
 	Host string
 	// PowerState is the observed vSphere power state when returned by an inspection call.
 	PowerState string
+	// GuestToolsRunningStatus is VirtualMachine.guest.toolsRunningStatus when returned by an inspection call.
+	GuestToolsRunningStatus string
 	// ResourcePoolRef is the VM's resourcePool managed-object reference.
 	ResourcePoolRef VMotionManagedObjectReference
 	// ResourcePoolOwner is the resource pool's owning compute-resource reference.
 	ResourcePoolOwner VMotionManagedObjectReference
 	// NetworkAdapterCount is the number of VirtualEthernetCard devices.
 	NetworkAdapterCount int
+	// ResourcePoolPath is the observed absolute resource-pool inventory path.
+	ResourcePoolPath string
+	// DatastorePaths are all datastores currently referenced by the VM.
+	DatastorePaths []string
+	// NetworkPaths are all networks currently referenced by the VM.
+	NetworkPaths []string
+	// HostComputeResourceRef is the observed host's owning compute resource.
+	HostComputeResourceRef VMotionManagedObjectReference
 }
 
 // ListVMotionVMInventory resolves each source failure-domain compute-resource

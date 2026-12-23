@@ -6,6 +6,7 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -100,6 +101,10 @@ func (m *InfrastructureManager) AddTargetVCenter(ctx context.Context, infra *con
 		return nil, fmt.Errorf("infrastructure spec has no vSphere platform configuration")
 	}
 
+	if err := ValidateTargetFailureDomains(infra.Spec.PlatformSpec.VSphere.FailureDomains, failureDomains); err != nil {
+		return nil, err
+	}
+
 	// Build set of existing vCenter servers for deduplication.
 	existingServers := make(map[string]bool)
 	for _, vc := range infra.Spec.PlatformSpec.VSphere.VCenters {
@@ -158,6 +163,19 @@ func (m *InfrastructureManager) AddTargetVCenter(ctx context.Context, infra *con
 	}
 
 	return updated, nil
+}
+
+// ValidateTargetFailureDomains rejects same-name entries with different intended
+// configuration before preparation mutates credentials or Infrastructure.
+func ValidateTargetFailureDomains(existing, desired []configv1.VSpherePlatformFailureDomainSpec) error {
+	known := make(map[string]configv1.VSpherePlatformFailureDomainSpec, len(existing)+len(desired))
+	for _, fd := range append(append([]configv1.VSpherePlatformFailureDomainSpec(nil), existing...), desired...) {
+		if previous, found := known[fd.Name]; found && !apiequality.Semantic.DeepEqual(previous, fd) {
+			return fmt.Errorf("validating target failure domain %q: existing topology or configuration differs from intended destination", fd.Name)
+		}
+		known[fd.Name] = fd
+	}
+	return nil
 }
 
 // RemoveSourceVCenter removes the vCenter and associated failure domains for the

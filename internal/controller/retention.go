@@ -16,6 +16,8 @@ import (
 	"github.com/openshift/vcf-migration-operator/internal/util"
 )
 
+const allowDeletionAnnotationValue = "true"
+
 func (r *VmwareCloudFoundationMigrationReconciler) permissionReader() client.Reader {
 	return util.PermissionReader(r.APIReader, r.Client)
 }
@@ -52,7 +54,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateRetentionFinalizer(ctx 
 			if err != nil {
 				return err
 			}
-			if complete || latest.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == "true" {
+			if (complete && !hasUnresolvedVMotionAction(latest)) || latest.Annotations[migrationv1alpha1.AnnotationAllowDeletion] == allowDeletionAnnotationValue {
 				changed = controllerutil.RemoveFinalizer(latest, migrationv1alpha1.FinalizerName)
 			}
 		}
