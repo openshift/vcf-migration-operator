@@ -51,23 +51,28 @@ authorization checks:
 - destination network: `Network.Assign`;
 - cross-vCenter destination VM folder: `VirtualMachine.Inventory.Register`.
 
-Graceful shutdown separately checks `VirtualMachine.Interact.PowerOff`; normal
-power-on checks `VirtualMachine.Interact.PowerOn` on the actual registered VM.
-Checking `System.View` alone is never treated as mutation permission. No claim is
-made that a future destination VM's inherited rights have already been checked.
-The checker API does not receive migration Hot/Cold intent, so orchestration must
-still establish all rights needed by its chosen sequence before disruption.
+Graceful shutdown separately checks `VirtualMachine.Interact.PowerOff` and
+requires VMware Tools to be running (`guest.toolsRunningStatus ==
+guestToolsRunning`); normal power-on checks `VirtualMachine.Interact.PowerOn` on
+the actual registered VM. Before Cold shutdown begins, `CheckColdReadiness`
+verifies `poweredOn`, `guestToolsRunning`, source `VirtualMachine.Interact.PowerOff`
+and `Resource.ColdMigrate`, destination placement/trust/registration checks, and
+destination folder `VirtualMachine.Interact.PowerOn` without running a
+powered-on `CheckRelocate_Task`. The qualified `CheckRelocate_Task` runs only
+after graceful shutdown observes `poweredOff`. Checking `System.View` alone is
+never treated as mutation permission. The checker API does not receive migration
+Hot/Cold intent, so orchestration must still establish all rights needed by its
+chosen sequence before disruption.
 
 ## Mutation and observation semantics
 
-- Shutdown uses only `ShutdownGuest`, never hard power-off.
+- Shutdown uses only `ShutdownGuest` (requiring `guestToolsRunning`), never hard power-off.
 - Power-on uses `PowerOnVM_Task` with no host override, only for a powered-off VM.
   Suspended VM resume is rejected. This API has deprecated vCenter usage;
-  selected release/DRS behavior must be qualified before enabling Cold migration.
-  shortcut: the CI vCenter role must grant the Cold-migration boot privileges
-  (`VirtualMachine.Interact.PowerOff`/`PowerOn`, `Resource.ColdMigrate`) before
-  Cold VMotion (PR 8) can run in the e2e job; add them to the CI vCenter role
-  setup when that work starts.
+  selected release/DRS behavior must be qualified on target vSphere releases.
+  Note: CI/lab vCenter roles must grant Cold-migration privileges
+  (`VirtualMachine.Interact.PowerOff`, `VirtualMachine.Interact.PowerOn`,
+  `Resource.ColdMigrate`) to run live Cold VMotion tests.
 - Relocation submits the frozen specification once.
 - A dedicated SOAP service client shares authentication cookies and the existing
   verified transport, but bypasses higher-level SDK retry wrappers. Its transport

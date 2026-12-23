@@ -37,20 +37,29 @@ import (
 )
 
 type hotControlPlaneTestBackend struct {
-	submit        func(context.Context, string, string, string, vsphere.VMotionPlacement) (vsphere.VMotionSubmission, error)
-	observe       func(context.Context, string, string) (vsphere.VMotionTaskObservation, error)
-	inspect       func(context.Context, string, string, string) (vsphere.VMotionVM, error)
-	checkRelocate func(context.Context, string, string, string, vsphere.VMotionPlacement) (vsphere.VMotionCheckResult, error)
-	list          func(context.Context, string, string, []vsphere.VMotionSourceFailureDomain, []string) (vsphere.VMotionInventory, error)
+	submit             func(context.Context, string, string, string, vsphere.VMotionPlacement) (vsphere.VMotionSubmission, error)
+	observe            func(context.Context, string, string) (vsphere.VMotionTaskObservation, error)
+	inspect            func(context.Context, string, string, string) (vsphere.VMotionVM, error)
+	checkRelocate      func(context.Context, string, string, string, vsphere.VMotionPlacement) (vsphere.VMotionCheckResult, error)
+	checkColdReadiness func(context.Context, string, string, string, vsphere.VMotionPlacement) error
+	shutdownGuest      func(context.Context, string, string, string) (vsphere.VMotionSubmission, error)
+	powerOn            func(context.Context, string, string, string) (vsphere.VMotionSubmission, error)
+	list               func(context.Context, string, string, []vsphere.VMotionSourceFailureDomain, []string) (vsphere.VMotionInventory, error)
 }
 
 func (b *hotControlPlaneTestBackend) Relocate(ctx context.Context, vc, dc, biosUUID string, target vsphere.VMotionPlacement) (vsphere.VMotionSubmission, error) {
 	return b.submit(ctx, vc, dc, biosUUID, target)
 }
-func (b *hotControlPlaneTestBackend) ShutdownGuest(context.Context, string, string, string) (vsphere.VMotionSubmission, error) {
+func (b *hotControlPlaneTestBackend) ShutdownGuest(ctx context.Context, vc, dc, id string) (vsphere.VMotionSubmission, error) {
+	if b.shutdownGuest != nil {
+		return b.shutdownGuest(ctx, vc, dc, id)
+	}
 	return vsphere.VMotionSubmission{}, nil
 }
-func (b *hotControlPlaneTestBackend) PowerOn(context.Context, string, string, string) (vsphere.VMotionSubmission, error) {
+func (b *hotControlPlaneTestBackend) PowerOn(ctx context.Context, vc, dc, id string) (vsphere.VMotionSubmission, error) {
+	if b.powerOn != nil {
+		return b.powerOn(ctx, vc, dc, id)
+	}
 	return vsphere.VMotionSubmission{}, nil
 }
 func (b *hotControlPlaneTestBackend) ObserveTask(ctx context.Context, vc, id string) (vsphere.VMotionTaskObservation, error) {
@@ -67,6 +76,12 @@ func (b *hotControlPlaneTestBackend) CheckRelocate(ctx context.Context, vc, dc, 
 		return b.checkRelocate(ctx, vc, dc, id, target)
 	}
 	return vsphere.VMotionCheckResult{}, nil
+}
+func (b *hotControlPlaneTestBackend) CheckColdReadiness(ctx context.Context, vc, dc, id string, target vsphere.VMotionPlacement) error {
+	if b.checkColdReadiness != nil {
+		return b.checkColdReadiness(ctx, vc, dc, id, target)
+	}
+	return nil
 }
 func (b *hotControlPlaneTestBackend) ListVMotionVMInventory(ctx context.Context, vc, dc string, fds []vsphere.VMotionSourceFailureDomain, ids []string) (vsphere.VMotionInventory, error) {
 	return b.list(ctx, vc, dc, fds, ids)

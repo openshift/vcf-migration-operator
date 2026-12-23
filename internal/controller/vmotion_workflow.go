@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -56,8 +58,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		return ctrl.Result{}, nil
 	}
 	if a := s.ActiveAction; a != nil && !terminalVMotionObservation(a.ObservationState) {
-		if a.NodeName != n.Name || a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM {
-			return wait, fmt.Errorf("reconciling Hot workers: another action owns execution")
+		if !isExpectedVMotionActionForNode(s.FrozenPlan.Mode, n.Name, a) {
+			return wait, fmt.Errorf("reconciling VMotion workers: another action owns execution")
 		}
 		return wait, r.observeVMotionAction(ctx, m, backend)
 	}
@@ -71,7 +73,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 		return wait, err
 	}
 	if m.Spec.NodeMigration.Workers.VMotion.Mode != s.FrozenPlan.Mode {
-		return wait, fmt.Errorf("reconciling Hot workers: selected mode changed")
+		return wait, fmt.Errorf("reconciling VMotion workers: selected mode changed")
 	}
 	ctx = r.hotWorkerContext(ctx, m)
 	if err := execution.Check(ctx); err != nil {
@@ -80,17 +82,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 	if s.ActiveAction == nil && allHotWorkersPending(s) && !hotWorkerPreparationRecorded(m) {
 		return wait, r.prepareHotWorkers(ctx, m)
 	}
-	if n.State == migrationv1alpha1.NodeMigrationStateAborting {
-		return wait, r.finishHotWorkerAbort(ctx, m, n)
-	}
-	if n.RelocationOutcome != nil {
-		if !hasBoundHotWorkerRelocation(s, n) {
-			return wait, fmt.Errorf("reconciling Hot workers: relocation success is not bound to active action")
-		}
-		return wait, r.recoverHotWorker(ctx, m, n, backend)
-	}
-	if n.State == migrationv1alpha1.NodeMigrationStateMigrating || n.State == migrationv1alpha1.NodeMigrationStateWaitingForNode {
-		return wait, fmt.Errorf("reconciling Hot workers: operation evidence is missing; refusing replay")
+	if handled, err := r.advanceActiveVMotionNode(ctx, m, n, backend); handled {
+		return wait, err
 	}
 	if err := r.admitHotWorker(ctx, m, n, backend, namespace, deployment); err != nil {
 		if n.State == migrationv1alpha1.NodeMigrationStatePreparing {
@@ -111,15 +104,149 @@ func (r *VmwareCloudFoundationMigrationReconciler) reconcileHotWorkers(ctx conte
 
 func validateHotWorkerExecution(m *migrationv1alpha1.VmwareCloudFoundationMigration) error {
 	if !sameVMotionExecution(m, m) {
-		return fmt.Errorf("reconciling Hot workers: frozen execution identity is incomplete")
+		return fmt.Errorf("reconciling VMotion nodes: frozen execution identity is incomplete")
 	}
-	if m.Status.NodeMigration.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot {
-		return fmt.Errorf("reconciling Hot workers: only Hot mode is supported")
+	mode := m.Status.NodeMigration.FrozenPlan.Mode
+	if mode != migrationv1alpha1.VMotionModeHot && mode != migrationv1alpha1.VMotionModeCold {
+		return fmt.Errorf("reconciling VMotion nodes: unsupported mode %q", mode)
 	}
 	if hasVMotionAction(m) {
 		return validateVMotionActionIdentity(m)
 	}
 	return nil
+}
+
+func isExpectedVMotionActionForNode(mode migrationv1alpha1.VMotionMode, nodeName string, a *migrationv1alpha1.NodeMigrationAction) bool {
+	if a == nil || a.NodeName != nodeName {
+		return false
+	}
+	if mode == migrationv1alpha1.VMotionModeHot {
+		return a.Kind == migrationv1alpha1.NodeMigrationActionRelocateVM
+	}
+	return mode == migrationv1alpha1.VMotionModeCold &&
+		(a.Kind == migrationv1alpha1.NodeMigrationActionShutdownGuest ||
+			a.Kind == migrationv1alpha1.NodeMigrationActionRelocateVM ||
+			a.Kind == migrationv1alpha1.NodeMigrationActionPowerOnVM)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) advanceActiveVMotionNode(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend) (bool, error) {
+	s := m.Status.NodeMigration
+	if n.State == migrationv1alpha1.NodeMigrationStateAborting {
+		return true, r.finishHotWorkerAbort(ctx, m, n)
+	}
+	if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeCold && (n.PowerOnOutcome != nil || n.RelocationOutcome != nil || n.ShutdownOutcome != nil) {
+		return true, r.advanceColdNode(ctx, m, n, backend)
+	}
+	if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeHot && n.RelocationOutcome != nil {
+		if !hasBoundHotWorkerRelocation(s, n) {
+			return true, fmt.Errorf("reconciling Hot node %q: relocation success is not bound to active action", n.Name)
+		}
+		return true, r.recoverHotWorker(ctx, m, n, backend)
+	}
+	if n.State == migrationv1alpha1.NodeMigrationStateMigrating || n.State == migrationv1alpha1.NodeMigrationStateWaitingForNode {
+		return true, fmt.Errorf("reconciling VMotion node %q: operation evidence is missing; refusing replay", n.Name)
+	}
+	return false, nil
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) advanceColdNode(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend) error {
+	s := m.Status.NodeMigration
+	if n.PowerOnOutcome != nil {
+		if hasBoundVMotionOutcome(s, n, migrationv1alpha1.NodeMigrationActionPowerOnVM) {
+			return r.recoverHotWorker(ctx, m, n, backend)
+		}
+		if canRetryVMotionAction(s, n.Name, migrationv1alpha1.NodeMigrationActionPowerOnVM, n.PowerOnOutcome) {
+			return r.inspectAndSubmitColdPowerOn(ctx, m, n, backend)
+		}
+		return fmt.Errorf("reconciling Cold node %q: power-on outcome is not bound to active action", n.Name)
+	}
+	if n.RelocationOutcome != nil {
+		if hasBoundVMotionOutcome(s, n, migrationv1alpha1.NodeMigrationActionRelocateVM) {
+			return r.inspectAndSubmitColdPowerOn(ctx, m, n, backend)
+		}
+		if canRetryVMotionAction(s, n.Name, migrationv1alpha1.NodeMigrationActionRelocateVM, n.RelocationOutcome) {
+			return r.checkAndSubmitColdRelocation(ctx, m, n, backend)
+		}
+		return fmt.Errorf("reconciling Cold node %q: relocation outcome is not bound to active action", n.Name)
+	}
+	if hasBoundVMotionOutcome(s, n, migrationv1alpha1.NodeMigrationActionShutdownGuest) {
+		return r.checkAndSubmitColdRelocation(ctx, m, n, backend)
+	}
+	if canRetryVMotionAction(s, n.Name, migrationv1alpha1.NodeMigrationActionShutdownGuest, n.ShutdownOutcome) {
+		return r.submitVMotionAction(ctx, m, n.Name, migrationv1alpha1.NodeMigrationActionShutdownGuest, backend)
+	}
+	return fmt.Errorf("reconciling Cold node %q: shutdown outcome is not bound to active action", n.Name)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) checkAndSubmitColdRelocation(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend) error {
+	if err := r.checkColdPostShutdownRelocation(ctx, m, n, backend); err != nil {
+		return r.recordColdPostShutdownIntervention(ctx, m, n, err)
+	}
+	return r.submitVMotionAction(ctx, m, n.Name, migrationv1alpha1.NodeMigrationActionRelocateVM, backend)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) inspectAndSubmitColdPowerOn(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionBackend) error {
+	s := m.Status.NodeMigration
+	readCtx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	observed, err := backend.InspectVM(readCtx, s.FrozenPlan.DestinationVCenter, n.TargetDatacenter, n.VMBIOSUUID)
+	cancel()
+	if err != nil {
+		return r.recordColdPostShutdownIntervention(ctx, m, n, fmt.Errorf("inspecting Cold destination VM before power-on: %w", err))
+	}
+	if err := validateVMotionDestinationPlacement(n, s.FrozenPlan.DestinationVCenter, observed, string(vimtypes.VirtualMachinePowerStatePoweredOff)); err != nil {
+		return r.recordColdPostShutdownIntervention(ctx, m, n, err)
+	}
+	return r.submitVMotionAction(ctx, m, n.Name, migrationv1alpha1.NodeMigrationActionPowerOnVM, backend)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) checkColdPostShutdownRelocation(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, backend vsphere.VMotionReadOnlyBackend) error {
+	ctx, cancel := context.WithTimeout(ctx, vmotionReadTimeout)
+	defer cancel()
+	if err := execution.Check(ctx); err != nil {
+		return err
+	}
+	s := m.Status.NodeMigration
+	source, err := backend.InspectVM(ctx, s.FrozenPlan.SourceVCenter, s.FrozenPlan.SourceDatacenter, n.VMBIOSUUID)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(source.BIOSUUID, n.VMBIOSUUID) || source.InventoryPath != n.SourceInventoryPath || source.PowerState != string(vimtypes.VirtualMachinePowerStatePoweredOff) {
+		return fmt.Errorf("checking Cold relocation for node %q: source VM identity, location or poweredOff state changed", n.Name)
+	}
+	if err := r.validateHotWorkerSourceOwner(ctx, m, n, source, backend); err != nil {
+		return err
+	}
+	placement, err := r.targetVMotionPlacement(ctx, m, n)
+	if err != nil {
+		return err
+	}
+	checked, err := backend.CheckRelocate(ctx, s.FrozenPlan.SourceVCenter, s.FrozenPlan.SourceDatacenter, n.VMBIOSUUID, placement)
+	if err != nil {
+		return err
+	}
+	if err := evaluateVMotionCheckFindings(ctx, n.Name, checked.Findings); err != nil {
+		return err
+	}
+	return execution.Check(ctx)
+}
+
+func (r *VmwareCloudFoundationMigrationReconciler) recordColdPostShutdownIntervention(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress, cause error) error {
+	klog.FromContext(ctx).Error(cause, "Cold VMotion step blocked after shutdown; recording intervention", "node", n.Name)
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmotionReadTimeout)
+	defer cancel()
+	if err := r.updateVMotionExecution(persistCtx, m, func(latest *migrationv1alpha1.VmwareCloudFoundationMigration) (bool, error) {
+		if !canClaimVMotionAction(latest, m) || !sameVMotionNodeProgress(vmotionActionNode(latest.Status.NodeMigration, n.Name), n) {
+			return false, nil
+		}
+		setVMotionIntervention(latest.Status.NodeMigration, cause.Error(), metav1.Now())
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(m, nil, "Warning", "ColdVMotionIntervention", "ColdVMotion", "Cold VMotion for %s requires administrator intervention: %v", n.Name, cause)
+	}
+	return cause
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) hotWorkerContext(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration) context.Context {
@@ -163,7 +290,11 @@ func (r *VmwareCloudFoundationMigrationReconciler) relocateHotWorker(ctx context
 	if err != nil || !drained {
 		return wait, err
 	}
-	if err := r.submitVMotionAction(ctx, m, n.Name, migrationv1alpha1.NodeMigrationActionRelocateVM, backend); err != nil {
+	kind := migrationv1alpha1.NodeMigrationActionRelocateVM
+	if m.Status.NodeMigration.FrozenPlan.Mode == migrationv1alpha1.VMotionModeCold {
+		kind = migrationv1alpha1.NodeMigrationActionShutdownGuest
+	}
+	if err := r.submitVMotionAction(ctx, m, n.Name, kind, backend); err != nil {
 		return wait, err
 	}
 	return wait, nil
@@ -182,8 +313,8 @@ func (r *VmwareCloudFoundationMigrationReconciler) beginHotWorkerAbort(ctx conte
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) finishHotWorkerAbort(ctx context.Context, m *migrationv1alpha1.VmwareCloudFoundationMigration, n *migrationv1alpha1.NodeMigrationProgress) error {
-	if n.RelocationOutcome != nil || (m.Status.NodeMigration.ActiveAction != nil && m.Status.NodeMigration.ActiveAction.NodeName == n.Name) {
-		return fmt.Errorf("aborting Hot worker: action evidence forbids pre-claim abort")
+	if n.ShutdownOutcome != nil || n.RelocationOutcome != nil || n.PowerOnOutcome != nil || (m.Status.NodeMigration.ActiveAction != nil && m.Status.NodeMigration.ActiveAction.NodeName == n.Name) {
+		return fmt.Errorf("aborting VMotion node: action evidence forbids pre-claim abort")
 	}
 	if err := openshift.NewNodeMigrationManager(r.KubeClient).RestoreScheduling(ctx, n.Name, n.NodeUID, m.Status.NodeMigration.ExecutionID, n.OriginalSchedulingState == migrationv1alpha1.NodeMigrationSchedulingStateSchedulable); err != nil {
 		return err
@@ -252,10 +383,14 @@ func nextHotWorker(s *migrationv1alpha1.NodeMigrationStatus) (*migrationv1alpha1
 	}
 	var active *migrationv1alpha1.NodeMigrationProgress
 	var pending []*migrationv1alpha1.NodeMigrationProgress
+	expectedMode := migrationv1alpha1.VMotionModeHot
+	if s.FrozenPlan != nil && s.FrozenPlan.Mode != "" {
+		expectedMode = s.FrozenPlan.Mode
+	}
 	for i := range s.Workers.Nodes {
 		n := &s.Workers.Nodes[i]
-		if n.RequestedMode != migrationv1alpha1.VMotionModeHot {
-			return nil, fmt.Errorf("selecting Hot worker %q: frozen mode is not Hot", n.Name)
+		if n.RequestedMode != expectedMode {
+			return nil, fmt.Errorf("selecting VMotion worker %q: frozen mode %q does not match plan mode %q", n.Name, n.RequestedMode, expectedMode)
 		}
 		switch n.State {
 		case migrationv1alpha1.NodeMigrationStatePending:
@@ -308,7 +443,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) updateHotWorker(ctx context.C
 			}
 		}
 		if role.Succeeded > 0 {
-			role.ObservedMode = migrationv1alpha1.VMotionModeHot
+			role.ObservedMode = latest.Status.NodeMigration.FrozenPlan.Mode
 		}
 		return true, nil
 	})
@@ -431,7 +566,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) recoverHotWorker(ctx context.
 	return r.updateHotWorker(ctx, m, n, func(current *migrationv1alpha1.NodeMigrationProgress) {
 		now := metav1.Now()
 		current.State = migrationv1alpha1.NodeMigrationStateSucceeded
-		current.ObservedMode = migrationv1alpha1.VMotionModeHot
+		current.ObservedMode = m.Status.NodeMigration.FrozenPlan.Mode
 		current.CompletedAt = &now
 		current.LastTransitionTime = &now
 	})

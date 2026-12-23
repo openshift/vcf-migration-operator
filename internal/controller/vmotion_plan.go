@@ -31,8 +31,7 @@ const (
 	vmotionControlPlaneRole  = "control-plane"
 	vmotionMachineAnnotation = "machine.openshift.io/machine"
 
-	vmotionPlanFrozenMessage     = "VMotion plan frozen; ready to execute when spec.state is set to Running"
-	vmotionColdPlanFrozenMessage = "VMotion plan frozen; Cold VMotion execution is not yet enabled"
+	vmotionPlanFrozenMessage = "VMotion plan frozen; ready to execute when spec.state is set to Running"
 	// vmotionPlanSteadyStateRequeue spaces out post-freeze drift checks: each one
 	// repeats a full vCenter login and datacenter inventory.
 	vmotionPlanSteadyStateRequeue = 5 * time.Minute
@@ -865,9 +864,6 @@ func (r *VmwareCloudFoundationMigrationReconciler) retryVMotionPlan(ctx context.
 }
 
 func vmotionPlanMessageForMode(mode migrationv1alpha1.VMotionMode) string {
-	if mode == migrationv1alpha1.VMotionModeCold {
-		return vmotionColdPlanFrozenMessage
-	}
 	return vmotionPlanFrozenMessage
 }
 

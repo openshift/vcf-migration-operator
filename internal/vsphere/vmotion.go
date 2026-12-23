@@ -96,13 +96,16 @@ func uniqueVM(ctx context.Context, s *Session, vc, uuid string) (*object.Virtual
 		return nil, VMotionVM{}, fmt.Errorf("resolving unique VMotion VM: inventory lookup failed")
 	}
 	var observed mo.VirtualMachine
-	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "runtime.powerState", "runtime.host"}, &observed); err != nil {
+	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "runtime.powerState", "runtime.host", "guest.toolsRunningStatus"}, &observed); err != nil {
 		return nil, VMotionVM{}, fmt.Errorf("inspecting VMotion VM: property lookup failed")
 	}
 	if observed.Config == nil || !strings.EqualFold(observed.Config.Uuid, uuid) {
 		return nil, VMotionVM{}, fmt.Errorf("inspecting VMotion VM: identity changed during lookup")
 	}
 	identity.PowerState = string(observed.Runtime.PowerState)
+	if observed.Guest != nil {
+		identity.GuestToolsRunningStatus = observed.Guest.ToolsRunningStatus
+	}
 	if observed.Runtime.Host != nil {
 		identity.Host, err = find.InventoryPath(ctx, s.Client.Client, *observed.Runtime.Host)
 		if err != nil {
@@ -126,7 +129,7 @@ func (b *vmotionBackend) InspectVM(ctx context.Context, vc, dc, uuid string) (VM
 
 func observeVMotionPlacement(ctx context.Context, s *Session, vc string, vm *object.VirtualMachine, identity VMotionVM) (VMotionVM, error) {
 	var properties mo.VirtualMachine
-	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "resourcePool", "datastore", "network", "runtime.host", "runtime.powerState"}, &properties); err != nil {
+	if err := vm.Properties(ctx, vm.Reference(), []string{"config.uuid", "resourcePool", "datastore", "network", "runtime.host", "runtime.powerState", "guest.toolsRunningStatus"}, &properties); err != nil {
 		return VMotionVM{}, fmt.Errorf("observing VMotion placement: property lookup failed")
 	}
 	if properties.Config == nil || !strings.EqualFold(properties.Config.Uuid, identity.BIOSUUID) || properties.ResourcePool == nil || properties.Runtime.Host == nil {
@@ -157,6 +160,9 @@ func observeVMotionPlacement(ctx context.Context, s *Session, vc string, vm *obj
 		return VMotionVM{}, fmt.Errorf("observing VMotion placement: host path unavailable")
 	}
 	identity.PowerState = string(properties.Runtime.PowerState)
+	if properties.Guest != nil {
+		identity.GuestToolsRunningStatus = properties.Guest.ToolsRunningStatus
+	}
 	for _, group := range []struct {
 		references []types.ManagedObjectReference
 		paths      *[]string
@@ -382,6 +388,41 @@ func (b *vmotionBackend) relocation(ctx context.Context, vc, dc, uuid string, pl
 	return s, vm, spec, err
 }
 
+func (b *vmotionBackend) CheckColdReadiness(ctx context.Context, vc, dc, uuid string, placement VMotionPlacement) error {
+	s, _, err := b.session(ctx, vc, dc)
+	if err != nil {
+		return err
+	}
+	vm, identity, err := uniqueVM(ctx, s, vc, uuid)
+	if err != nil {
+		return err
+	}
+	if identity.PowerState != string(types.VirtualMachinePowerStatePoweredOn) {
+		return fmt.Errorf("checking Cold VMotion readiness: source VM is not powered on")
+	}
+	if identity.GuestToolsRunningStatus != string(types.VirtualMachineToolsRunningStatusGuestToolsRunning) {
+		return fmt.Errorf("checking Cold VMotion readiness: VMware Tools are not running for graceful shutdown")
+	}
+	if err := requireVMotionPrivileges(ctx, s, vm.Reference(), "VirtualMachine.Interact.PowerOff", "Resource.ColdMigrate"); err != nil {
+		return err
+	}
+	target, p, err := b.session(ctx, placement.VCenter, placement.Datacenter)
+	if err != nil {
+		return err
+	}
+	spec, err := relocationSpec(ctx, s, target, p, vm, uuid, placement)
+	if err != nil {
+		return err
+	}
+	if spec.Folder == nil {
+		return fmt.Errorf("checking Cold VMotion readiness: destination folder reference missing")
+	}
+	if err := requireVMotionPrivileges(ctx, target, *spec.Folder, "VirtualMachine.Interact.PowerOn"); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (b *vmotionBackend) CheckRelocate(ctx context.Context, vc, dc, uuid string, placement VMotionPlacement) (VMotionCheckResult, error) {
 	s, vm, spec, err := b.relocation(ctx, vc, dc, uuid, placement)
 	if err != nil {
@@ -505,6 +546,9 @@ func (b *vmotionBackend) powerVM(ctx context.Context, vc, dc, uuid, privilege st
 	}
 	if identity.PowerState != want {
 		return nil, nil, fmt.Errorf("preparing VMotion power operation: unexpected power state")
+	}
+	if privilege == "VirtualMachine.Interact.PowerOff" && identity.GuestToolsRunningStatus != string(types.VirtualMachineToolsRunningStatusGuestToolsRunning) {
+		return nil, nil, fmt.Errorf("preparing VMotion power operation: VMware Tools are not running for graceful shutdown")
 	}
 	if err := requireVMotionPrivileges(ctx, s, vm.Reference(), privilege); err != nil {
 		return nil, nil, err

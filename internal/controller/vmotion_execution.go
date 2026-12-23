@@ -98,6 +98,28 @@ func terminalVMotionObservation(state migrationv1alpha1.NodeMigrationObservation
 	return state == migrationv1alpha1.NodeMigrationObservationSucceeded || state == migrationv1alpha1.NodeMigrationObservationFailed
 }
 
+func validateVMotionActionKindForNode(mode migrationv1alpha1.VMotionMode, kind migrationv1alpha1.NodeMigrationActionKind, node *migrationv1alpha1.NodeMigrationProgress) error {
+	if mode == migrationv1alpha1.VMotionModeHot && kind != migrationv1alpha1.NodeMigrationActionRelocateVM {
+		return fmt.Errorf("claiming VMotion action: Hot mode permits relocation only")
+	}
+	if kind == migrationv1alpha1.NodeMigrationActionPowerOnVM && (node.RelocationOutcome == nil || node.RelocationOutcome.State != migrationv1alpha1.NodeMigrationOutcomeSucceeded) {
+		return fmt.Errorf("claiming VMotion power-on: relocation success is not recorded")
+	}
+	if mode == migrationv1alpha1.VMotionModeCold && kind == migrationv1alpha1.NodeMigrationActionRelocateVM &&
+		(node.ShutdownOutcome == nil || node.ShutdownOutcome.State != migrationv1alpha1.NodeMigrationOutcomeSucceeded) {
+		return fmt.Errorf("claiming VMotion Cold relocation: graceful shutdown success is not recorded")
+	}
+	return nil
+}
+
+func shouldEnterMigratingOnClaim(mode migrationv1alpha1.VMotionMode, kind migrationv1alpha1.NodeMigrationActionKind, state migrationv1alpha1.NodeMigrationState) bool {
+	if state != migrationv1alpha1.NodeMigrationStatePreparing {
+		return false
+	}
+	return mode == migrationv1alpha1.VMotionModeHot ||
+		(mode == migrationv1alpha1.VMotionModeCold && kind == migrationv1alpha1.NodeMigrationActionShutdownGuest)
+}
+
 // submitVMotionAction follows the private worker workflow's fresh admission,
 // drain and feasibility gates. The public selector does not call that workflow.
 // Only a newly acknowledged claim can reach the mutating backend, even if a
@@ -143,22 +165,15 @@ func (r *VmwareCloudFoundationMigrationReconciler) submitVMotionAction(ctx conte
 		if !canRetryVMotionAction(s, nodeName, kind, *previous) {
 			return false, nil
 		}
-		if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeHot && kind != migrationv1alpha1.NodeMigrationActionRelocateVM {
-			return false, fmt.Errorf("claiming VMotion action: Hot mode permits relocation only")
-		}
-		if kind == migrationv1alpha1.NodeMigrationActionPowerOnVM && (node.RelocationOutcome == nil || node.RelocationOutcome.State != migrationv1alpha1.NodeMigrationOutcomeSucceeded) {
-			return false, fmt.Errorf("claiming VMotion power-on: relocation success is not recorded")
-		}
-		if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeCold && kind == migrationv1alpha1.NodeMigrationActionRelocateVM &&
-			(node.ShutdownOutcome == nil || node.ShutdownOutcome.State != migrationv1alpha1.NodeMigrationOutcomeSucceeded) {
-			return false, fmt.Errorf("claiming VMotion Cold relocation: graceful shutdown success is not recorded")
+		if err := validateVMotionActionKindForNode(s.FrozenPlan.Mode, kind, node); err != nil {
+			return false, err
 		}
 		owner := s.FrozenPlan.SourceVCenter
 		if kind == migrationv1alpha1.NodeMigrationActionPowerOnVM {
 			owner = s.FrozenPlan.DestinationVCenter
 		}
 		now := metav1.Now()
-		if node.State == migrationv1alpha1.NodeMigrationStatePreparing && s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeHot {
+		if shouldEnterMigratingOnClaim(s.FrozenPlan.Mode, kind, node.State) {
 			node.State = migrationv1alpha1.NodeMigrationStateMigrating
 			node.LastTransitionTime = &now
 		}
@@ -463,24 +478,56 @@ func hasVMotionAction(m *migrationv1alpha1.VmwareCloudFoundationMigration) bool 
 }
 
 func hasBoundHotWorkerRelocation(s *migrationv1alpha1.NodeMigrationStatus, n *migrationv1alpha1.NodeMigrationProgress) bool {
-	a := s.ActiveAction
-	return a != nil && n.RelocationOutcome != nil && a.Kind == migrationv1alpha1.NodeMigrationActionRelocateVM && a.NodeName == n.Name && a.NodeUID == n.NodeUID &&
-		a.VMBIOSUUID == n.VMBIOSUUID && a.ObservationState == migrationv1alpha1.NodeMigrationObservationSucceeded && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded
+	return hasBoundVMotionOutcome(s, n, migrationv1alpha1.NodeMigrationActionRelocateVM)
 }
 
-// hotWorkerActionCanAdvance hands a terminal success to recovery, not a new
-// action claim. Paused, stale, failed and ambiguous executions stay observed.
+func hasBoundVMotionOutcome(s *migrationv1alpha1.NodeMigrationStatus, n *migrationv1alpha1.NodeMigrationProgress, kind migrationv1alpha1.NodeMigrationActionKind) bool {
+	a := s.ActiveAction
+	outcomePtr := vmotionOutcome(n, kind)
+	if a == nil || outcomePtr == nil || *outcomePtr == nil {
+		return false
+	}
+	outcome := *outcomePtr
+	return a.Kind == kind && a.NodeName == n.Name && a.NodeUID == n.NodeUID &&
+		a.VMBIOSUUID == n.VMBIOSUUID && a.ObservationState == migrationv1alpha1.NodeMigrationObservationSucceeded &&
+		outcome.ActionID == a.ActionID && outcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded
+}
+
+// hotWorkerActionCanAdvance hands a terminal success to the next step
+// (recovery in Hot; next Cold step or recovery in Cold). Paused, stale,
+// failed and ambiguous executions stay observed.
 func hotWorkerActionCanAdvance(expected, latest *migrationv1alpha1.VmwareCloudFoundationMigration) bool {
-	if !sameVMotionExecution(expected, latest) || !canClaimVMotionAction(latest, expected) {
+	if !sameVMotionExecution(expected, latest) {
 		return false
 	}
 	s := latest.Status.NodeMigration
 	a := s.ActiveAction
-	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot || a == nil || a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM || a.ObservationState != migrationv1alpha1.NodeMigrationObservationSucceeded {
+	if latest.Name != migrationv1alpha1.SingletonName || latest.Namespace != migrationv1alpha1.SingletonNamespace ||
+		!latest.DeletionTimestamp.IsZero() || latest.Generation != expected.Generation || latest.Spec.State != migrationv1alpha1.MigrationStateRunning ||
+		s.Intervention != nil || !sameVMotionAction(a, expected.Status.NodeMigration.ActiveAction) {
+		return false
+	}
+	if a == nil {
+		return false
+	}
+	if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeHot && a.Kind != migrationv1alpha1.NodeMigrationActionRelocateVM {
+		return false
+	}
+	if s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeHot && s.FrozenPlan.Mode != migrationv1alpha1.VMotionModeCold {
 		return false
 	}
 	n := vmotionActionNode(s, a.NodeName)
-	return n != nil && n.RelocationOutcome != nil && n.RelocationOutcome.ActionID == a.ActionID && n.RelocationOutcome.State == migrationv1alpha1.NodeMigrationOutcomeSucceeded
+	if n == nil {
+		return false
+	}
+	if a.ObservationState == migrationv1alpha1.NodeMigrationObservationSucceeded {
+		return hasBoundVMotionOutcome(s, n, a.Kind)
+	}
+	if a.ObservationState == migrationv1alpha1.NodeMigrationObservationFailed {
+		outcomePtr := vmotionOutcome(n, a.Kind)
+		return outcomePtr != nil && canRetryVMotionAction(s, a.NodeName, a.Kind, *outcomePtr)
+	}
+	return false
 }
 
 func (r *VmwareCloudFoundationMigrationReconciler) vmotionReadBackend(m *migrationv1alpha1.VmwareCloudFoundationMigration) vsphere.VMotionReadOnlyBackend {

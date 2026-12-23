@@ -132,6 +132,11 @@ type VMotionReadOnlyBackend interface {
 	ListVMotionVMInventory(ctx context.Context, vcenter, datacenter string, sourceFailureDomains []VMotionSourceFailureDomain, biosUUIDs []string) (VMotionInventory, error)
 	// CheckRelocate performs a read-only native feasibility check for the exact frozen placement.
 	CheckRelocate(ctx context.Context, sourceVCenter, sourceDatacenter, biosUUID string, target VMotionPlacement) (VMotionCheckResult, error)
+	// CheckColdReadiness performs read-only pre-shutdown Cold VMotion checks:
+	// powered-on source identity, running VMware Tools for graceful guest shutdown,
+	// source shutdown/ColdMigrate rights, and exact destination placement/trust/rights
+	// without running a powered-on CheckRelocate_Task as a Cold pass/fail gate.
+	CheckColdReadiness(ctx context.Context, sourceVCenter, sourceDatacenter, biosUUID string, target VMotionPlacement) error
 	// InspectVM performs a read-only post-operation identity, host and power-state observation.
 	InspectVM(ctx context.Context, vcenter, datacenter, biosUUID string) (VMotionVM, error)
 	// ObserveTask performs a read-only lookup within ownerVCenter; task IDs are never global.

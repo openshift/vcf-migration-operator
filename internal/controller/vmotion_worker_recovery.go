@@ -16,18 +16,22 @@ import (
 // to match the frozen destination. Extra ISO datastores or secondary networks
 // fail closed rather than being ignored during release qualification.
 func validateHotWorkerPlacement(frozen *migrationv1alpha1.NodeMigrationProgress, destination string, observed vsphere.VMotionVM) error {
-	if frozen == nil || !strings.EqualFold(observed.BIOSUUID, frozen.VMBIOSUUID) || observed.PowerState != string(vimtypes.VirtualMachinePowerStatePoweredOn) || observed.InventoryPath == "" || observed.Host == "" {
-		return fmt.Errorf("verifying Hot worker destination: VM identity, power or inventory evidence is unavailable")
+	return validateVMotionDestinationPlacement(frozen, destination, observed, string(vimtypes.VirtualMachinePowerStatePoweredOn))
+}
+
+func validateVMotionDestinationPlacement(frozen *migrationv1alpha1.NodeMigrationProgress, destination string, observed vsphere.VMotionVM, wantPowerState string) error {
+	if frozen == nil || !strings.EqualFold(observed.BIOSUUID, frozen.VMBIOSUUID) || observed.PowerState != wantPowerState || observed.InventoryPath == "" || observed.Host == "" {
+		return fmt.Errorf("verifying VMotion destination: VM identity, power or inventory evidence is unavailable")
 	}
 	if frozen.TargetDatacenter == "" || frozen.TargetResourcePool == "" || observed.ResourcePoolPath != frozen.TargetResourcePool ||
 		!allHotWorkerPathsMatch(observed.DatastorePaths, frozen.TargetDatastore) || !allHotWorkerPathsMatch(observed.NetworkPaths, effectiveVMotionNetwork(frozen.TargetDatacenter, frozen.TargetNetwork)) {
-		return fmt.Errorf("verifying Hot worker destination: pool, datastore or network differs from frozen placement")
+		return fmt.Errorf("verifying VMotion destination: pool, datastore or network differs from frozen placement")
 	}
 	pool, owner := observed.ResourcePoolRef, observed.ResourcePoolOwner
 	if pool.VCenter != destination || pool.Datacenter != frozen.TargetDatacenter || pool.Type != "ResourcePool" || pool.Value == "" ||
 		owner.VCenter != destination || owner.Datacenter != frozen.TargetDatacenter || owner.Value == "" ||
 		(owner.Type != "ClusterComputeResource" && owner.Type != "ComputeResource") || observed.HostComputeResourceRef != owner {
-		return fmt.Errorf("verifying Hot worker destination: host or resource-pool ownership is outside frozen scope")
+		return fmt.Errorf("verifying VMotion destination: host or resource-pool ownership is outside frozen scope")
 	}
 	return nil
 }

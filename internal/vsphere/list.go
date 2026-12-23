@@ -28,6 +28,8 @@ type VMotionVM struct {
 	Host string
 	// PowerState is the observed vSphere power state when returned by an inspection call.
 	PowerState string
+	// GuestToolsRunningStatus is VirtualMachine.guest.toolsRunningStatus when returned by an inspection call.
+	GuestToolsRunningStatus string
 	// ResourcePoolRef is the VM's resourcePool managed-object reference.
 	ResourcePoolRef VMotionManagedObjectReference
 	// ResourcePoolOwner is the resource pool's owning compute-resource reference.

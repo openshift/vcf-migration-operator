@@ -104,7 +104,7 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerPlacement(ctx c
 		return err
 	}
 	if !strings.EqualFold(source.BIOSUUID, n.VMBIOSUUID) || source.InventoryPath != n.SourceInventoryPath || source.PowerState != string(vimtypes.VirtualMachinePowerStatePoweredOn) {
-		return fmt.Errorf("admitting Hot worker: source VM identity, location or power changed")
+		return fmt.Errorf("admitting VMotion node: source VM identity, location or power changed")
 	}
 	if err := r.validateHotWorkerSourceOwner(ctx, m, n, source, backend); err != nil {
 		return err
@@ -112,6 +112,12 @@ func (r *VmwareCloudFoundationMigrationReconciler) checkHotWorkerPlacement(ctx c
 	placement, err := r.targetVMotionPlacement(ctx, m, n)
 	if err != nil {
 		return err
+	}
+	if s.FrozenPlan.Mode == migrationv1alpha1.VMotionModeCold {
+		if err := backend.CheckColdReadiness(ctx, s.FrozenPlan.SourceVCenter, s.FrozenPlan.SourceDatacenter, n.VMBIOSUUID, placement); err != nil {
+			return err
+		}
+		return execution.Check(ctx)
 	}
 	checked, err := backend.CheckRelocate(ctx, s.FrozenPlan.SourceVCenter, s.FrozenPlan.SourceDatacenter, n.VMBIOSUUID, placement)
 	if err != nil {
@@ -153,9 +159,9 @@ func (r *VmwareCloudFoundationMigrationReconciler) validateHotWorkerIdentities(c
 	}
 	for _, identity := range identities {
 		frozen := vmotionActionNode(s, identity.node.Name)
-		if frozen == nil || !strings.EqualFold(frozen.VMBIOSUUID, identity.biosUUID) || frozen.RequestedMode != migrationv1alpha1.VMotionModeHot ||
+		if frozen == nil || !strings.EqualFold(frozen.VMBIOSUUID, identity.biosUUID) || frozen.RequestedMode != s.FrozenPlan.Mode ||
 			(frozen.OriginalSchedulingState != migrationv1alpha1.NodeMigrationSchedulingStateSchedulable && frozen.OriginalSchedulingState != migrationv1alpha1.NodeMigrationSchedulingStateUnschedulable) {
-			return fmt.Errorf("admitting Hot worker: frozen BIOS UUID, mode or scheduling state is invalid")
+			return fmt.Errorf("admitting VMotion node: frozen BIOS UUID, mode or scheduling state is invalid")
 		}
 	}
 	for i := range nodes.Items {

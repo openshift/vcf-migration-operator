@@ -384,6 +384,108 @@ func TestVMotionMutationResponseLossIsNotReplayed(t *testing.T) {
 	}
 }
 
+func TestVMotionColdReadinessAndGuestToolsCheck(t *testing.T) {
+	simulator.Test(func(ctx context.Context, client *vim25.Client) {
+		s := newTestSession(ctx, t, client)
+		s.Client.SessionManager = session.NewManager(client)
+		p := Params{Server: client.URL().Host, Datacenter: s.Datacenter, Username: t.Name(), Insecure: true}
+		key := cacheKey(p)
+		if err := lockSessionCache(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sessionCache[key] = s
+		<-sessionGate
+		defer func() {
+			if err := lockSessionCache(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			delete(sessionCache, key)
+			<-sessionGate
+		}()
+
+		vms, err := s.Finder.VirtualMachineList(ctx, "*")
+		if err != nil || len(vms) == 0 {
+			t.Fatalf("VirtualMachineList: %v", err)
+		}
+		pools, err := s.Finder.ResourcePoolList(ctx, "*")
+		if err != nil || len(pools) == 0 {
+			t.Fatalf("ResourcePoolList: %v", err)
+		}
+		datastores, err := s.Finder.DatastoreList(ctx, "*")
+		if err != nil || len(datastores) == 0 {
+			t.Fatalf("DatastoreList: %v", err)
+		}
+		networks, err := s.Finder.NetworkList(ctx, "*")
+		if err != nil || len(networks) == 0 {
+			t.Fatalf("NetworkList: %v", err)
+		}
+		networkPath, err := find.InventoryPath(ctx, client, networks[0].Reference())
+		if err != nil {
+			t.Fatalf("InventoryPath: %v", err)
+		}
+		var properties mo.VirtualMachine
+		if err := vms[0].Properties(ctx, vms[0].Reference(), []string{"config.uuid"}, &properties); err != nil {
+			t.Fatalf("Properties: %v", err)
+		}
+		biosUUID := properties.Config.Uuid
+		placement := VMotionPlacement{
+			VCenter: p.Server, Datacenter: s.Datacenter,
+			ResourcePool: pools[0].InventoryPath, Datastore: datastores[0].InventoryPath, Network: networkPath,
+		}
+		backend := NewVMotionBackend(func(context.Context, string, string) (Params, error) { return p, nil })
+
+		simVM := simulator.Map(ctx).Get(vms[0].Reference()).(*simulator.VirtualMachine)
+		prevTools := simVM.Guest.ToolsRunningStatus
+		defer func() { simVM.Guest.ToolsRunningStatus = prevTools }()
+
+		simVM.Guest.ToolsRunningStatus = string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning)
+		inspected, err := backend.InspectVM(ctx, p.Server, s.Datacenter, biosUUID)
+		if err != nil {
+			t.Fatalf("InspectVM: %v", err)
+		}
+		if inspected.GuestToolsRunningStatus != string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning) {
+			t.Fatalf("GuestToolsRunningStatus = %q, want guestToolsNotRunning", inspected.GuestToolsRunningStatus)
+		}
+		if err := backend.CheckColdReadiness(ctx, p.Server, s.Datacenter, biosUUID, placement); err == nil {
+			t.Fatal("CheckColdReadiness: accepted VM with guestToolsNotRunning")
+		}
+		if _, err := backend.ShutdownGuest(ctx, p.Server, s.Datacenter, biosUUID); err == nil {
+			t.Fatal("ShutdownGuest: accepted VM with guestToolsNotRunning")
+		}
+
+		simVM.Guest.ToolsRunningStatus = string(types.VirtualMachineToolsRunningStatusGuestToolsRunning)
+		inspected, err = backend.InspectVM(ctx, p.Server, s.Datacenter, biosUUID)
+		if err != nil {
+			t.Fatalf("InspectVM: %v", err)
+		}
+		if inspected.GuestToolsRunningStatus != string(types.VirtualMachineToolsRunningStatusGuestToolsRunning) {
+			t.Fatalf("GuestToolsRunningStatus = %q, want guestToolsRunning", inspected.GuestToolsRunningStatus)
+		}
+		if err := backend.CheckColdReadiness(ctx, p.Server, s.Datacenter, biosUUID, placement); err != nil {
+			t.Fatalf("CheckColdReadiness: %v", err)
+		}
+
+		// Invalid target placement must be rejected before shutdown.
+		badPlacement := placement
+		badPlacement.ResourcePool = "/OtherDC/host/Resources"
+		if err := backend.CheckColdReadiness(ctx, p.Server, s.Datacenter, biosUUID, badPlacement); err == nil {
+			t.Fatal("CheckColdReadiness: accepted invalid target placement")
+		}
+
+		// Powered-off VM is rejected by CheckColdReadiness (pre-shutdown requires poweredOn).
+		task, err := vms[0].PowerOff(ctx)
+		if err != nil {
+			t.Fatalf("PowerOff: %v", err)
+		}
+		if err := task.Wait(ctx); err != nil {
+			t.Fatalf("PowerOff Wait: %v", err)
+		}
+		if err := backend.CheckColdReadiness(ctx, p.Server, s.Datacenter, biosUUID, placement); err == nil {
+			t.Fatal("CheckColdReadiness: accepted poweredOff VM")
+		}
+	})
+}
+
 func TestVMotionMutationTransportDoesNotReplay(t *testing.T) {
 	recorder := &vmotionHTTPRecorder{}
 	transport := vmotionMutationTransport{base: recorder}
