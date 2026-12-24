@@ -8,6 +8,7 @@
 - Kubernetes 1.30+ with the `admissionregistration.k8s.io/v1`
   ValidatingAdmissionPolicy API available
 - vSphere CSI storage removed from the cluster (required by preflight; see [Preflight: vSphere CSI storage](#preflight-vsphere-csi-storage) below)
+- The [firewall and network rules](firewall-requirements.md) that apply to your migration opened before it starts
 
 ## Install the Operator
 
